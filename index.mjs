@@ -643,8 +643,9 @@ export const MuseAiPlugin = async (input, options) => {
       // gateway loop guard scans tool_calls arguments too — and a
       // risky payload falls through to the inline path instead.
       let delivery = null
+      const isSvg = String(file.mime ?? "").toLowerCase() === "image/svg+xml"
       if (opts.toolDeliver && !remote && size > 0 && size <= cap
-        && (file.kind === "file" || file.kind === "video")) {
+        && (file.kind === "file" || file.kind === "video" || isSvg)) {
         let name = safeDeliverName(file)
         if (usedNames.has(name)) {
           const ext = name.match(/\.[a-z0-9]{1,10}$/i)?.[0] ?? ""
@@ -653,7 +654,7 @@ export const MuseAiPlugin = async (input, options) => {
           while (usedNames.has(`${stem}-${n}${ext}`)) n++
           name = `${stem}-${n}${ext}`
         }
-        const text = file.kind === "file" ? cleanTextOf(file) : null
+        const text = file.kind === "file" || isSvg ? cleanTextOf(file) : null
         const content = text ?? Buffer.from(file.data).toString("base64")
         const path = `muse-deliver/${name}`
         if (!loopGuardRisk(JSON.stringify({ file_path: path, content }))) {
