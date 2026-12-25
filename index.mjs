@@ -643,10 +643,14 @@ export const MuseAiPlugin = async (input, options) => {
       // gateway loop guard scans tool_calls arguments too — and a
       // risky payload falls through to the inline path instead.
       let delivery = null
+      // 上游可能把 SVG 文本挂在 .png 文件名/图片 mime 下（真机月亮图），按内容嗅探
+      const headText = file.data?.length ? Buffer.from(file.data.slice(0, 512)).toString("utf8") : ""
       const isSvg = String(file.mime ?? "").toLowerCase() === "image/svg+xml"
+        || /<svg[\s>]/i.test(headText)
       if (opts.toolDeliver && !remote && size > 0 && size <= cap
         && (file.kind === "file" || file.kind === "video" || isSvg)) {
         let name = safeDeliverName(file)
+        if (isSvg && !/\.svg$/i.test(name)) name = name.replace(/\.[a-z0-9]+$/i, "") + ".svg"
         if (usedNames.has(name)) {
           const ext = name.match(/\.[a-z0-9]{1,10}$/i)?.[0] ?? ""
           const stem = name.slice(0, name.length - ext.length)
