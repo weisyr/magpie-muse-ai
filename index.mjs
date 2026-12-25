@@ -959,7 +959,7 @@ export const MuseAiPlugin = async (input, options) => {
       text = typeof c === "string" ? c
         : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
     } catch { text = "" }
-    return /"error"\s*:|error:|failed|failure|denied|permission|失败|错误|被拒绝|无权限/i
+    return /"error"\s*:\s*"|\berror\b[^\n]{0,40}\b(failed|denied)\b|tool (call )?failed|permission denied|失败|被拒绝|无权限/i
       .test(text)
   }
 
@@ -985,9 +985,12 @@ export const MuseAiPlugin = async (input, options) => {
       deliveriesByCall.delete(callId)
       let payload
       if (toolResultFailed(msg)) {
+        const c = msg?.content
+        const raw = typeof c === "string" ? c
+          : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
         payload = {
           text: [state.fallbackText,
-            "（工具交付失败，已降级正文内嵌/下载链接返回。）"]
+            `（工具交付失败，已降级正文内嵌/下载链接返回。DSH 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`]
             .filter(Boolean).join("\n\n"),
           toolCall: null,
         }
