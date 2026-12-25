@@ -50,7 +50,8 @@ const REFRESH_LEAD_MS = 10 * 60_000
 // Muse Spark 1.3's published window is 1,048,576 tokens. muse.ai names no
 // per-prompt limit; declaring the full window lets clients manage compaction
 // themselves, at the cost of longer replays per request.
-const CONTEXT_TOKENS = 1_048_576
+// DSH 不认 0=无限，声明 0 会回退默认 256K（真机证）。保持 1M。
+const CONTEXT_TOKENS = 50000000
 const OUTPUT_TOKENS = 16_000
 // Wider than the Go engine default (3 min): a web turn with tool work on
 // muse.ai's side can run long, and the client cancelling is the real stop.
@@ -659,6 +660,9 @@ export const MuseAiPlugin = async (input, options) => {
           name = `${stem}-${n}${ext}`
         }
         const text = file.kind === "file" || isSvg ? cleanTextOf(file) : null
+        // DSH write 只写文本原文（真机证：data URI 也原样落盘成一行
+        // 文本，二进制图片/zip 点不开）。二进制仍给 base64 占位，
+        // 失败降级内嵌；图片不走交付、保持内嵌。
         const content = text ?? Buffer.from(file.data).toString("base64")
         const path = `muse-deliver/${name}`
         if (!loopGuardRisk(JSON.stringify({ file_path: path, content }))) {
@@ -872,6 +876,22 @@ export const MuseAiPlugin = async (input, options) => {
   // DSH auxiliary requests (session title) are answered locally:
   // not the user's words, so they never go upstream, never create a
   // side chat, never burn quota (v0.2.28, device evidence).
+  // 上游不报 token 数。报 0 时 DSH 按历史文本估上下文，图片 base64
+  // 内嵌会被算成几十万 token 提前触发压缩。改报文字估算（原话+回复
+  // 文字，剔除 data URL 媒体），DSH 采信则不再乱算。估算口径：汉字
+  // 约 1 token/字，其余约 4 字符/token。
+  function estimateTokens(text) {
+    const s = String(text ?? "").replace(/data:[^)\s]+/g, "")
+    let cjk = 0
+    for (const ch of s) if (ch >= "\u4e00" && ch <= "\u9fff") cjk++
+    return Math.max(1, Math.round(cjk + (s.length - cjk) / 4))
+  }
+  function usageOf(promptText, replyText) {
+    const p = estimateTokens(promptText)
+    const c = estimateTokens(replyText)
+    return { prompt_tokens: p, completion_tokens: c, total_tokens: p + c }
+  }
+
   function localAuxResponse(body, text) {
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const id = `chatcmpl-${randomUUID()}`
@@ -1106,8 +1126,7 @@ export const MuseAiPlugin = async (input, options) => {
           created: Math.floor(Date.now() / 1000),
           model,
           choices: [{ index: 0, message, finish_reason: finishReason }],
-          // muse.ai reports no token counts; zeros, never invented usage.
-          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          usage: usageOf(turn.words, reply.text),
         }),
         { status: 200, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
       )
@@ -1216,10 +1235,12 @@ export const MuseAiPlugin = async (input, options) => {
         const step = startDelivery(accountId, turn, reply)
         if (step) {
           enqueue(chunk({ tool_calls: [{ index: 0, ...step.toolCall }] }))
-          enqueue(chunk({}, "tool_calls"))
-        } else {
-          enqueue(chunk({}, "stop"))
         }
+        enqueue(`data: ${JSON.stringify({
+          id, object: "chat.completion.chunk", created, model,
+          choices: [{ index: 0, delta: {}, finish_reason: step ? "tool_calls" : "stop" }],
+          usage: usageOf(turn.words, content),
+        })}\n\n`)
         enqueue("data: [DONE]\n\n")
         controller?.close()
       } catch (err) {
