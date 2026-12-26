@@ -1215,6 +1215,8 @@ export const MuseAiPlugin = async (input, options) => {
     if (isWorkIntent(turn.prompt || "") && !bridgeInjected.has(convKey)) {
       bridgeInjected.add(convKey)
       turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared)}\n\n${skillCatalogText()}`
+    } else if (isWorkIntent(turn.prompt || "")) {
+      turn.prompt = `${turn.prompt}\n\n[提醒：你正在 DSH 工具桥模式，本地文件用 dsh-tool 围栏块调用 read 等工具，不要说读不到本地路径。]`
     }
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const account = { id: accountId, cookies: cred.cookies, cookieExpires: cred.cookieExpires }
