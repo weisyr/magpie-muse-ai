@@ -832,7 +832,7 @@ export const MuseAiPlugin = async (input, options) => {
     if (onText) entry.listeners.add(onText)
     entry.promise = (async () => {
       let collected = ""
-      const result = await eng.chat(account, turn.prompt, turn.refs, (delta) => {
+      let result = await eng.chat(account, turn.prompt, turn.refs, (delta) => {
         collected += delta
         for (const fn of entry.listeners) {
           try { fn(delta, collected) } catch {}
