@@ -1,5 +1,5 @@
 {
-  "description": "Magpie provider plugin for muse.ai web accounts: password/OTP/cookie sign-in, Noise/Hatch protocol, pure original-words chat in a reused side chat, image/video generation, no browser needed",
+  "description": "Experimental Muse DSH tool bridge: pure original-words plus whitelisted DSH tools (read/grep/glob/edit/write/bash) executed on device",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
@@ -29,5 +29,5 @@
     "test": "bun test"
   },
   "type": "module",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }

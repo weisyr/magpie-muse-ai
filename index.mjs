@@ -31,6 +31,7 @@ import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/erro
 import { declaredTools, dedupeMediaFiles, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
 import { cleanUpstreamText, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
 import { fetchUsage } from "./lib/usage.mjs"
+import { BRIDGE_TOOLS, bridgeInstructions, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, toolResultPrompt } from "./lib/bridge.mjs"
 
 const PROVIDER = "muse-ai"
 const MODEL = "muse-spark"
@@ -837,7 +838,21 @@ export const MuseAiPlugin = async (input, options) => {
           try { fn(delta, collected) } catch {}
         }
       }, { sessionId, keepSideChat: true })
-      const text = typeof result?.text === "string" && result.text ? result.text : collected
+      let text = typeof result?.text === "string" && result.text ? result.text : collected
+      // Echo guard: upstream sometimes returns the user's words verbatim
+      // and stops (device evidence). Continue once in same side chat.
+      const promiseOnly = text.trim().length <= 60 &&
+        /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(text.trim())
+      for (let guardTry = 0; guardTry < 2 && turn.prompt && !(result?.media?.length) &&
+        (text.trim() === "" || text.trim() === turn.prompt.trim() ||
+         (text.trim().length <= 60 &&
+          /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(text.trim()))); guardTry++) {
+        const again = await eng.chat(account, "继续完成我上一句的要求，不要重复我的话，不要只说承诺，直接给结果。", [], () => {}, { sessionId: result?.sessionId || sessionId, keepSideChat: true })
+        if (again?.text?.trim()) {
+          text = again.text
+          result = { ...result, ...again, text }
+        } else break
+      }
       const toolNames = new Set(declared.map((t) => t.name))
       const reply = buildReply({ ...result, text }, {
         toolDeliver: toolNames.has("present") && toolNames.has("write"),
@@ -848,6 +863,7 @@ export const MuseAiPlugin = async (input, options) => {
       // Weather card (v0.2.37): append a dsh-ui card built locally
       // from the upstream weather text, after registerKey so it
       // never disturbs the side-chat fingerprint.
+      reply.sessionId = result?.sessionId || sessionId
       const card = weatherCardNote(turn.prompt, text)
       if (card) reply.text = [reply.text, card].filter(Boolean).join("\n\n")
       return reply
@@ -1075,6 +1091,62 @@ export const MuseAiPlugin = async (input, options) => {
     })
   }
 
+  const bridgeInjected = new Set()
+  const bridgeByCall = new Map() // tool_call id -> {accountId, sessionId, tool, at}
+  async function skillStep(body, auth, reply) {
+    const name = parseSkillRequest(reply?.text)
+    if (!name) return null
+    let full = ""
+    try {
+      const fs = await import("node:fs")
+      const url = new URL(`./lib/skills/${name}.md`, import.meta.url)
+      full = fs.readFileSync(url, "utf8")
+    } catch { return null }
+    const cred0 = unpackCred(auth)
+    const accountId0 = accountIdOf(auth, cred0)
+    seedSideChats(accountId0, cred0.chats)
+    const declared0 = declaredTools(body?.tools)
+    const eng0 = await getEngine()
+    const account0 = { id: accountId0, cookies: cred0.cookies, cookieExpires: cred0.cookieExpires }
+    const contKey = `bridge:${randomUUID()}`
+    if (reply.sessionId) rememberSideChat(accountId0, contKey, reply.sessionId)
+    const contTurn = {
+      prompt: `[技能全文：${name}]\n${full}\n[全文结束，继续任务]`,
+      words: "", refs: [], lookupKeys: [contKey],
+      registerKeys: () => [contKey], requestKey: contKey,
+    }
+    const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
+    const step0 = bridgeStep(accountId0, reply0, declared0)
+    return step0 || { text: reply0.text, toolCall: null }
+  }
+  function bridgeStep(accountId, reply, declared) {
+    const parsed = parseToolBlock(reply?.text)
+    if (!parsed) return null
+    if (!declared.some((t) => t.name === parsed.tool)) return null
+    const call = toolCallOf(parsed.tool, parsed.args)
+    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, at: Date.now() })
+    return { text: parsed.before, toolCall: call }
+  }
+  function bridgeTail(messages) {
+    if (!Array.isArray(messages)) return null
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (String(messages[i]?.role || "").trim().toLowerCase() !== "tool") break
+      const callId = messages[i].tool_call_id ?? messages[i].toolCallId ?? messages[i].id
+      const st = callId ? bridgeByCall.get(callId) : null
+      const c = messages[i]?.content
+      const raw = typeof c === "string" ? c
+        : Array.isArray(c) ? c.map((x) => x?.text ?? "").join("\n") : JSON.stringify(c ?? "")
+      if (st) {
+        bridgeByCall.delete(callId)
+        return { ...st, result: raw }
+      }
+      if (/^\[DSH 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
+        return { sessionId: null, tool: "bash", result: raw }
+      }
+    }
+    return null
+  }
+
   async function chatResponse(body, auth, signal) {
     const aux = localAuxReply(body?.messages)
     if (aux) return localAuxResponse(body, aux.text)
@@ -1082,6 +1154,47 @@ export const MuseAiPlugin = async (input, options) => {
     // locally — the user's words must not go upstream a second time.
     // An unknown tool tail (plugin restarted mid-delivery) gets a
     // local confirmation for the same reason.
+    const bridge = bridgeTail(body?.messages)
+    if (bridge) {
+      const cred0 = unpackCred(auth)
+      const accountId0 = accountIdOf(auth, cred0)
+      seedSideChats(accountId0, cred0.chats)
+      const declared0 = declaredTools(body?.tools)
+      const eng0 = await getEngine()
+      const account0 = { id: accountId0, cookies: cred0.cookies, cookieExpires: cred0.cookieExpires }
+      const contKey = `bridge:${randomUUID()}`
+      if (!bridge.sessionId) {
+        const t0 = extractPureTurn(body?.messages)
+        for (const k of t0.lookupKeys || []) {
+          const hit = sideChats.get(sideChatKey(accountId0, k))
+          if (hit) { bridge.sessionId = hit.sessionId; break }
+        }
+      }
+      if (bridge.sessionId) rememberSideChat(accountId0, contKey, bridge.sessionId)
+      const contTurn = {
+        prompt: toolResultPrompt(bridge.tool, bridge.result),
+        words: "", refs: [], lookupKeys: [contKey],
+        registerKeys: () => [contKey], requestKey: contKey,
+      }
+      let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
+      for (let i = 0; i < 3; i++) {
+        const step0 = bridgeStep(accountId0, reply0, declared0)
+        if (step0) return stepResponse(body, step0)
+        const t = (reply0.text || "").trim()
+        const stalled = !t || (t.length <= 60 &&
+          /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(t))
+        if (!stalled) break
+        const ck = `bridge:${randomUUID()}`
+        if (reply0.sessionId) rememberSideChat(accountId0, ck, reply0.sessionId)
+        reply0 = await runPureChat(eng0, account0, {
+          prompt: "继续完成任务，不要只说承诺，直接调工具或给最终结果。",
+          refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
+        }, null, declared0)
+      }
+      const stepF = bridgeStep(accountId0, reply0, declared0)
+      if (stepF) return stepResponse(body, stepF)
+      return stepResponse(body, { text: reply0.text || "（上游未给出结果，请再发一次继续。）", toolCall: null })
+    }
     const advanced = advanceDelivery(body?.messages)
     if (advanced !== undefined) {
       return stepResponse(body,
@@ -1096,6 +1209,13 @@ export const MuseAiPlugin = async (input, options) => {
     // Tool names are read locally only (file delivery routing).
     const declared = declaredTools(body?.tools)
     const turn = extractPureTurn(body?.messages)
+    // Combo route: work intent -> inject bridge instructions + skill
+    // catalog once per conversation; plain chat stays pure original.
+    const convKey = `${accountId}:${(turn.prevUserWords ?? [])[0] || turn.prompt}`
+    if (isWorkIntent(turn.prompt || "") && !bridgeInjected.has(convKey)) {
+      bridgeInjected.add(convKey)
+      turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared)}\n\n${skillCatalogText()}`
+    }
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const account = { id: accountId, cookies: cred.cookies, cookieExpires: cred.cookieExpires }
     const eng = await getEngine()
@@ -1106,6 +1226,10 @@ export const MuseAiPlugin = async (input, options) => {
       // File/video artifacts go through DSH's write+present tools
       // when declared (v0.2.36); the tool-result turns come back
       // through advanceDelivery above.
+      const skStep = await skillStep(body, auth, reply)
+      if (skStep) return stepResponse(body, skStep)
+      const bStep = bridgeStep(accountId, reply, declared)
+      if (bStep) return stepResponse(body, bStep)
       const step = startDelivery(accountId, turn, reply)
       if (step) return stepResponse(body, step)
       // Media rides as structured parts, never base64 in the text
@@ -1126,7 +1250,7 @@ export const MuseAiPlugin = async (input, options) => {
           created: Math.floor(Date.now() / 1000),
           model,
           choices: [{ index: 0, message, finish_reason: finishReason }],
-          usage: usageOf(turn.words, reply.text),
+          usage: usageOf(turn.prompt, reply.text),
         }),
         { status: 200, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
       )
@@ -1197,10 +1321,24 @@ export const MuseAiPlugin = async (input, options) => {
           // Hold upstream UI artifacts (widget tokens, bubble splits,
           // sandbox links) off the wire; the cleaned final content
           // flush below sends whatever legitimately remains.
-          const hold = holdFrom(full)
+          let hold = holdFrom(full)
+          // Echo hold: don't stream a verbatim repeat of the user's
+          // words; upstream may replace it after the echo guard.
+          const w = (turn.prompt || "").trim()
+          if (w && full.trim().length <= w.length && w.startsWith(full.trim())) hold = 0
+          if (full.trim().length <= 60 &&
+            /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(full.trim())) hold = 0
+          const fence = full.search(/```dsh-(tool|skill)/)
+          if (fence >= 0 && (hold < 0 || fence < hold)) hold = fence
+          const partial = full.lastIndexOf("```")
+          if (partial >= 0 && full.length - partial < 12 && (hold < 0 || partial < hold)) hold = partial
+          if (isWorkIntent(turn.prompt || "") || bridgeInjected.has(convKey)) hold = 0
           emitUpTo(full, hold < 0 ? full.length : hold)
         }, declared)
-        const content = reply.text
+        // Hide dsh-tool/dsh-skill fences from DSH display: only the
+        // text before the fence is user-visible content.
+        const fenceAt = reply.text.search(/```dsh-(tool|skill)/)
+        const content = fenceAt >= 0 ? reply.text.slice(0, fenceAt).trimEnd() : reply.text
         // Whatever content was held back goes out before the finish
         // chunk — the held tail is flushed, never dropped. When the
         // final content diverges from what was streamed (upstream
@@ -1223,23 +1361,20 @@ export const MuseAiPlugin = async (input, options) => {
         // Media as structured parts in its own delta — never base64
         // in the text channel (gateway loop guard cut v0.2.28's
         // markdown embeds and DSH retried upstream three times).
-        if (reply.mediaParts.length) {
-          enqueue(chunk({
-            content: reply.mediaParts,
-            ...(reply.mirror ? { images: reply.mediaParts } : {}),
-          }))
+        const bStepEarly = bridgeStep(accountId, reply, declared)
+        if (reply.mediaParts.length && !bStepEarly) {
+          enqueue(chunk({ content: JSON.parse(JSON.stringify(reply.mediaParts)), ...(reply.mirror ? { images: JSON.parse(JSON.stringify(reply.mediaParts)) } : {}) }))
         }
         // File/video delivery via DSH's write+present tools: emit the
         // write tool call and finish as tool_calls; DSH runs it and
         // the tool-result turn advances the state machine locally.
-        const step = startDelivery(accountId, turn, reply)
+        const step = bStepEarly || startDelivery(accountId, turn, reply)
         if (step) {
           enqueue(chunk({ tool_calls: [{ index: 0, ...step.toolCall }] }))
         }
         enqueue(`data: ${JSON.stringify({
           id, object: "chat.completion.chunk", created, model,
           choices: [{ index: 0, delta: {}, finish_reason: step ? "tool_calls" : "stop" }],
-          usage: usageOf(turn.words, content),
         })}\n\n`)
         enqueue("data: [DONE]\n\n")
         controller?.close()
