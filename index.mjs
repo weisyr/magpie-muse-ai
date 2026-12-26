@@ -762,7 +762,7 @@ export const MuseAiPlugin = async (input, options) => {
         notes.push(`（有 ${reportable} 个产物取回失败，可在 Muse app 的对应旁聊里查看下载。）`)
       }
     }
-    if (result?.mediaMissing) {
+    if (result?.mediaMissing && !/present\s*成功|交付了\s*\d+\s*个文件|已交付/.test(raw)) {
       // Upstream signalled media but no artifact mounted in history
       // within the grace window — never end silently text-only.
       notes.push("（上游本轮像是生成了图片/视频/文件，但插件没能从对话记录里取到产物，可在 Muse app 的对应旁聊里查看下载。）")
