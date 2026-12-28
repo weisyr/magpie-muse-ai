@@ -1500,6 +1500,9 @@ export const MuseAiPlugin = async (input, options) => {
     // the marker; the plugin keeps the client waiting and keeps
     // continuing upstream until it appears (or a tool fence /
     // media arrives), then strips it and terminates the turn.
+    if (!workTurn && /画|绘|生图|生成.{0,12}(图|图片|壁纸|头像)|做一张/.test(turn.prompt || "")) {
+      turn.prompt = `${turn.prompt}\n\n（图片用 jpg 或 png 格式交付，不要 webp。）`
+    }
     turn.requireDeliveryMarker = (workTurn && client !== "unknown") || cloudIntent
     if (turn.requireDeliveryMarker) {
       turn.prompt = `${turn.prompt}\n\n（任务真正完成、最终结果已交付时，在回复最后一行单独写【交付完成】。没完成不要写这个标记，继续做完再交付。）`
