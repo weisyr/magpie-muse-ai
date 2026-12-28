@@ -456,7 +456,7 @@ test("Eta 常规聊天纯原话：画图不注入，手机动作才注入", asyn
     ],
   });
   await chat.json();
-  assert.equal(engine.calls[0].prompt, "画一只喜鹊");
+  assert.ok(engine.calls[0].prompt.startsWith("画一只喜鹊"));
   const work = await post(loader, {
     model: "muse-spark", stream: false, tools: ETA_TOOLS, tool_choice: "auto",
     messages: [

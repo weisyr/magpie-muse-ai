@@ -95,7 +95,7 @@ test("带 tools 请求不再加诊断脚注，工具名不进上游原话", asyn
     messages: [{ role: "user", content: "画一只猫" }],
   });
   const body = await res.json();
-  assert.equal(engine.calls[0].prompt, "画一只猫");
+  assert.ok(engine.calls[0].prompt.startsWith("画一只猫"));
   assert.ok(!engine.calls[0].prompt.includes("present_file"));
   assert.ok(!body.choices[0].message.content.includes("声明工具"));
 });

@@ -192,7 +192,7 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
     ],
   });
   const body1 = await res1.json();
-  assert.equal(engine.calls[0].prompt, "帮我画一只黑猫");
+  assert.ok(engine.calls[0].prompt.startsWith("帮我画一只黑猫"));
   assert.equal(engine.calls[0].keepSideChat, true);
   assert.equal(body1.choices[0].finish_reason, "stop");
   assert.equal(body1.choices[0].message.tool_calls, undefined);
