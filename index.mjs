@@ -1621,7 +1621,7 @@ export const MuseAiPlugin = async (input, options) => {
         const commitMs = opt.streamCommitMs ?? 1_500
         const heartbeatMs = opt.streamHeartbeatMs ?? 5_000
         const waitStarted = Date.now()
-        commitTimer = setTimeout(() => {
+        commitTimer = client === "eta" ? setTimeout(() => {
           enqueue(chunk({ content: "" }))
           heartbeat = setInterval(() => {
             // Visible waiting progress in the client's own
@@ -1629,8 +1629,8 @@ export const MuseAiPlugin = async (input, options) => {
             // an empty delta left the corner blank for minutes.
             try { enqueue(chunk({ content: "" })) } catch {}
           }, heartbeatMs)
-        }, commitMs)
-        enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
+        }, commitMs) : null
+        if (client === "eta") enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
         ctl.signal.throwIfAborted?.()
         let emitted = 0 // chars of the raw reply already streamed as content
         let streamed = "" // the exact text already on the wire as content
