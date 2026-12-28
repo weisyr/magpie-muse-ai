@@ -740,7 +740,7 @@ export const MuseAiPlugin = async (input, options) => {
       if (size > 0) fetched.push(entry)
       // Structured parts stay image/video only; files have no part
       // shape the gateway would keep anyway.
-      if (!delivery && size > 0 && (file.kind === "image" || file.kind === "video")) {
+      if (!delivery && opts.client !== "dsh" && size > 0 && (file.kind === "image" || file.kind === "video")) {
         if (size <= budget) {
           budget -= size
           embeddedBytes += size
