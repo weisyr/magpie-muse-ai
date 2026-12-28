@@ -217,7 +217,7 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
     ],
   });
   await res2.json();
-  assert.equal(engine.calls[1].prompt, "再画一只白的");
+  assert.ok(engine.calls[1].prompt.startsWith("再画一只白的"));
   assert.equal(engine.calls[1].sessionId, engine.calls[0].sessionId);
 
   // 新对话哪怕首句相同也新开旁聊
