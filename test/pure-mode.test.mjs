@@ -199,9 +199,10 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
   // v0.2.31: path-only media inlines as base64 markdown after the
   // loop-guard self-check; the structured part rides along too.
   const parts1 = body1.choices[0].message.content;
-  assert.equal(typeof parts1, "string");
-  assert.match(parts1, /画好了/);
-  assert.match(parts1, /!\[图片\]\(data:image\/png;base64,/);
+  assert.equal(parts1[0].type, "text");
+  assert.match(parts1[0].text, /画好了/);
+  assert.match(parts1[0].text, /!\[图片\]\(data:image\/png;base64,/);
+  assert.equal(parts1[1].type, "image_url");
 
   // 第二轮：同一对话复用同一旁聊
   const res2 = await post(loader, {
