@@ -1728,6 +1728,7 @@ export const MuseAiPlugin = async (input, options) => {
         if (step) {
           enqueue(chunk({ tool_calls: [{ index: 0, ...step.toolCall }] }))
         }
+        if (!step) enqueue(chunk({ reasoning_content: "云端处理完成\n" }))
         enqueue(`data: ${JSON.stringify({
           id, object: "chat.completion.chunk", created, model,
           choices: [{ index: 0, delta: {}, finish_reason: step ? "tool_calls" : "stop" }],
