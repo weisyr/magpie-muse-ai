@@ -564,11 +564,11 @@ export const MuseAiPlugin = async (input, options) => {
   // by 4/3 on the wire). v0.2.33 extends the proven text channel to
   // video and files: no public URL means a markdown download link
   // with a data URI, small text files go in as a code block.
-  const INLINE_IMAGE_BYTES = Math.floor(1.2 * 1024 * 1024)
+  const INLINE_IMAGE_BYTES = 3 * 1024 * 1024
   const INLINE_VIDEO_BYTES = 2 * 1024 * 1024
   const INLINE_FILE_BYTES = Math.floor(1.2 * 1024 * 1024)
   const INLINE_TEXT_BYTES = 64 * 1024
-  const INLINE_TOTAL_BYTES = Math.floor(2.4 * 1024 * 1024)
+  const INLINE_TOTAL_BYTES = 4 * 1024 * 1024
   const TEXT_FILE_EXTS = new Set(["txt", "md", "json", "csv", "tsv", "html",
     "xml", "yaml", "yml", "toml", "ini", "log", "js", "mjs", "ts", "py",
     "java", "c", "cpp", "h", "go", "rs", "sh", "css", "sql"])
@@ -1240,7 +1240,7 @@ export const MuseAiPlugin = async (input, options) => {
     const stream = new ReadableStream({
       async start(controller) {
         controller.enqueue(encoder.encode(chunk({ role: "assistant", content: "" })))
-        controller.enqueue(encoder.encode(chunk({ reasoning_content: "云端处理中…\n" })))
+        controller.enqueue(encoder.encode(chunk({ reasoning_content: "云端处理\n" })))
         const heartbeat = setInterval(() => {
           try {
             controller.enqueue(encoder.encode(chunk({ content: "" })))
@@ -1630,7 +1630,7 @@ export const MuseAiPlugin = async (input, options) => {
             try { enqueue(chunk({ content: "" })) } catch {}
           }, heartbeatMs)
         }, commitMs) : null
-        enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
+        enqueue(chunk({ reasoning_content: "云端处理\n" }))
         ctl.signal.throwIfAborted?.()
         let emitted = 0 // chars of the raw reply already streamed as content
         let streamed = "" // the exact text already on the wire as content

@@ -121,7 +121,7 @@ test("真机形状：双格式只内嵌 JPEG 一份，脚注标明", async () =>
 
 test("超限图片不内嵌，脚注说明去旁聊下载", async () => {
   const content = await postWithMedia([{
-    kind: "image", mime: "image/jpeg", data: noisyBytes(1300 * 1024),
+    kind: "image", mime: "image/jpeg", data: noisyBytes(3200 * 1024),
     filename: "big.jpg", width: 2048, height: 2048,
   }], [{ kind: "image", id: "big.jpg" }]);
   const text = content[0].text;
