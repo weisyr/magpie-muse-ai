@@ -1638,11 +1638,7 @@ export const MuseAiPlugin = async (input, options) => {
         // multi-MB SSE frame is what gateways/protocol converters
         // choke on, and the client then gets nothing at all
         // (Eta image return, device 2026-12-28).
-        const enqueueContent = (text) => {
-          for (let i = 0; i < text.length; i += 32768) {
-            enqueue(chunk({ content: text.slice(i, i + 32768) }))
-          }
-        }
+        const enqueueContent = (text) => enqueue(chunk({ content: text }))
         const emitUpTo = (full, limit) => {
           const end = Math.min(limit, full.length)
           if (end > emitted) {
