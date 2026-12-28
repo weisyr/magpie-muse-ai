@@ -1,5 +1,5 @@
 {
-  "description": "Experimental Muse DSH tool bridge: pure original-words plus whitelisted DSH tools (read/grep/glob/edit/write/bash) executed on device",
+  "description": "Muse web-account Magpie plugin: pure original-words chat plus DSH/Eta client tool bridge executed on device",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
@@ -29,5 +29,5 @@
     "test": "bun test"
   },
   "type": "module",
-  "version": "1.1.1"
+  "version": "1.3.0"
 }

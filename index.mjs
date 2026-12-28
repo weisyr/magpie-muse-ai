@@ -7,7 +7,7 @@
 // (lib/pure.mjs), upstream Muse works with its own tools in a reused side
 // chat, and the client turn ends when the upstream turn completes. No
 // client system prompt, tool catalogue or history is forwarded, and no
-// tool_calls are returned. No browser.
+// tool_calls are returned for the detected client (DSH/Eta) only. No browser.
 //
 // Host shapes verified against magpie-core internal/plugin/host.js:
 // - an api method's authorize result is kept as OAuth when it carries
@@ -31,7 +31,7 @@ import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/erro
 import { declaredTools, dedupeMediaFiles, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
 import { cleanUpstreamText, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
 import { fetchUsage } from "./lib/usage.mjs"
-import { BRIDGE_TOOLS, bridgeInstructions, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, toolResultPrompt } from "./lib/bridge.mjs"
+import { allowedTools, bridgeInstructions, bridgeReminder, detectClient, isCloudIntent, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, stripToolFences, toolResultPrompt } from "./lib/bridge.mjs"
 
 const PROVIDER = "muse-ai"
 const MODEL = "muse-spark"
@@ -426,14 +426,16 @@ export const MuseAiPlugin = async (input, options) => {
       if (!sideChats.has(key)) sideChats.set(key, { sessionId, at: 0 })
     }
   }
-  let persistTimer = null
+  const persistTimers = new Map()
   function persistSideChats(accountId) {
     // Debounced writeback into the credential pack via auth.set (the
     // same channel cookie rotation uses). Bookkeeping only: a failed
     // save costs one fresh side chat after restart, never the reply.
     if (typeof client?.auth?.set !== "function") return
-    clearTimeout(persistTimer)
-    persistTimer = setTimeout(async () => {
+    const pending = persistTimers.get(accountId)
+    if (pending) clearTimeout(pending)
+    const timer = setTimeout(async () => {
+      persistTimers.delete(accountId)
       const auth = knownAuth.get(accountId)
       if (!auth) return
       let cred
@@ -454,7 +456,8 @@ export const MuseAiPlugin = async (input, options) => {
       knownAuth.set(accountId, body)
       try { await client.auth.set({ path: { id: PROVIDER }, body }) } catch {}
     }, 500)
-    persistTimer.unref?.()
+    persistTimers.set(accountId, timer)
+    timer.unref?.()
   }
   function rememberSideChat(accountId, fingerprint, sessionId) {
     sideChats.set(sideChatKey(accountId, fingerprint), { sessionId, at: Date.now() })
@@ -479,6 +482,37 @@ export const MuseAiPlugin = async (input, options) => {
   // would also replay an identical first sentence in a brand-new
   // conversation (indistinguishable from a retry by request alone).
   const TURN_CACHE_MS = 3 * 60_000
+  const TURN_CACHE_FALLBACK_MS = 30_000
+  const TURN_CACHE_MAX = 60
+  const TURN_CACHE_MAX_BYTES = 32 * 1024 * 1024
+  // entry: {state:"running", sessionId, listeners:Set, promise}
+  //      | {state:"done", sessionId, at, reply, size, tagged}
+  //      | {state:"failed", sessionId, at}
+  const replyBytes = (reply) =>
+    (reply?.text?.length ?? 0) +
+    (reply?.fallbackText?.length ?? 0) +
+    (reply?.mediaParts ?? []).reduce((n, p) =>
+      n + (p?.image_url?.url?.length ?? 0) + (p?.video_url?.url?.length ?? 0), 0) +
+    (reply?.etaImages ?? []).reduce((n, img) => n + (img?.base64?.length ?? 0), 0)
+  function pruneTurnCache(now = Date.now()) {
+    let total = 0
+    for (const [key, e] of turnCache) {
+      const ttl = e.tagged ? TURN_CACHE_MS : TURN_CACHE_FALLBACK_MS
+      if (e.state === "done" && now - e.at > ttl) { turnCache.delete(key); continue }
+      if (e.state === "failed" && now - e.at > TURN_CACHE_MS) { turnCache.delete(key); continue }
+      if (e.state === "done") total += e.size ?? 0
+    }
+    if (turnCache.size <= TURN_CACHE_MAX && total <= TURN_CACHE_MAX_BYTES) return
+    const done = [...turnCache.entries()]
+      .filter(([, e]) => e.state === "done")
+      .sort((a, b) => a[1].at - b[1].at)
+    for (const [key, e] of done) {
+      if (turnCache.size <= TURN_CACHE_MAX && total <= TURN_CACHE_MAX_BYTES) break
+      turnCache.delete(key)
+      total -= e.size ?? 0
+    }
+  }
+
   const turnCache = new Map() // `${accountId}\0${requestKey}` -> entry
   // entry: {state:"running", sessionId, listeners:Set, promise}
   //      | {state:"done", sessionId, at, reply:{text, mediaParts, mirror}}
@@ -649,8 +683,9 @@ export const MuseAiPlugin = async (input, options) => {
       const headText = file.data?.length ? Buffer.from(file.data.slice(0, 512)).toString("utf8") : ""
       const isSvg = String(file.mime ?? "").toLowerCase() === "image/svg+xml"
         || /<svg[\s>]/i.test(headText)
-      if (opts.toolDeliver && !remote && size > 0 && size <= cap
-        && (file.kind === "file" || file.kind === "video" || isSvg)) {
+      const deliverText = (file.kind === "file" || isSvg) ? cleanTextOf(file) : null
+      const deliverContent = deliverText ?? (size > 0 ? Buffer.from(file.data).toString("base64") : null)
+      if (opts.toolDeliver && !remote && size > 0 && size <= cap && deliverContent !== null) {
         let name = safeDeliverName(file)
         if (isSvg && !/\.svg$/i.test(name)) name = name.replace(/\.[a-z0-9]+$/i, "") + ".svg"
         if (usedNames.has(name)) {
@@ -660,14 +695,9 @@ export const MuseAiPlugin = async (input, options) => {
           while (usedNames.has(`${stem}-${n}${ext}`)) n++
           name = `${stem}-${n}${ext}`
         }
-        const text = file.kind === "file" || isSvg ? cleanTextOf(file) : null
-        // DSH write 只写文本原文（真机证：data URI 也原样落盘成一行
-        // 文本，二进制图片/zip 点不开）。二进制仍给 base64 占位，
-        // 失败降级内嵌；图片不走交付、保持内嵌。
-        const content = text ?? Buffer.from(file.data).toString("base64")
         const path = `muse-deliver/${name}`
-        if (!loopGuardRisk(JSON.stringify({ file_path: path, content }))) {
-          delivery = { path, content, filename: name }
+        if (!loopGuardRisk(JSON.stringify({ file_path: path, content: deliverContent }))) {
+          delivery = { path, content: deliverContent, filename: name }
           usedNames.add(name)
         }
       }
@@ -679,6 +709,13 @@ export const MuseAiPlugin = async (input, options) => {
           ? `![图片](${remote})`
           : `[${label}](${remote})`)
         entry.shape = "远程链接返回"
+      } else if (opts.client === "eta" && file.kind !== "file") {
+        // Eta renders inline data-URI media as bare alt text
+        // （图片） and the MBs of base64 then live in its history,
+        // re-rendered and re-sent every round — device 2026-12-28
+        // freezes/crashes. Eta gets structured parts only; the
+        // gateway may host/convert those, and the text stays lean.
+        entry.shape = "结构化附件返回"
       } else if (size > 0 && size <= cap && inlineBytes + size <= INLINE_TOTAL_BYTES) {
         // v0.2.33: video/files ride the same text channel as images.
         // Small text files read better as a code block than a link.
@@ -736,6 +773,9 @@ export const MuseAiPlugin = async (input, options) => {
     for (const shape of new Set(fetched.map((f) => f.shape))) {
       if (shape.includes("未内嵌")) notes.push(`（${shape}。）`)
     }
+    if (opts.client === "eta" && fetched.some((f) => f.kind === "image" || f.kind === "video")) {
+      notes.push("（Eta 聊天不能显示回复里的图片/视频，产物在 Muse app 对应旁聊里查看；在 Eta 设置里启用 AI 生图后，画图会直接显示在 Eta 聊天界面。）")
+    }
     if (inlineRefused) {
       const onlyImages = inlineNotes.every((n) => n.entry.kind === "image")
       notes.push(`（${onlyImages ? "图片" : "文件"}数据可能触发防循环，未内嵌，可在 Magpie 设置关闭『停止循环的回复』后重试或去 Muse app 对应旁聊下载。）`)
@@ -777,7 +817,7 @@ export const MuseAiPlugin = async (input, options) => {
       .filter((name) => name && !/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(name)
         && !fetchedNames.has(name))
     if (fileNames.length) {
-      notes.push(`（上游生成的文件 ${[...new Set(fileNames)].join("、")} 未传回 DSH，可在 Muse app 的对应旁聊里下载。）`)
+      notes.push(`（上游生成的文件 ${[...new Set(fileNames)].join("、")} 未传回客户端，可在 Muse app 的对应旁聊里下载。）`)
     }
     if (result?.approvalsDenied > 0) {
       notes.push(`（上游有 ${result.approvalsDenied} 个操作审批被自动拒绝，相关操作未执行。）`)
@@ -787,6 +827,18 @@ export const MuseAiPlugin = async (input, options) => {
       mediaParts,
       mirror: mediaParts.length > 0 && embeddedBytes <= MIRROR_BUDGET_BYTES,
       deliveries,
+      // Eta cannot display reply images; the caller saves these to
+      // the phone via Eta's terminal tool and opens them instead.
+      etaImages: opts.client === "eta"
+        ? mediaFiles
+          .filter((f) => (f.kind === "image" || f.kind === "video") &&
+            f.data?.length && f.data.length <= 2 * 1024 * 1024)
+          .map((f) => ({
+            filename: String(f.filename || "muse-image").split(/[\\/]/).pop(),
+            mime: safeMime(f.mime, "image/jpeg"),
+            base64: Buffer.from(f.data).toString("base64"),
+          }))
+        : [],
       // Same reply the inline way, for when a delivery tool step
       // fails; built once here so the state machine never rebuilds.
       fallbackText: deliveries.length
@@ -805,10 +857,12 @@ export const MuseAiPlugin = async (input, options) => {
   // about to ask for again. A user cancel therefore lets this one
   // turn finish upstream in the background — bounded by the engine
   // timeout, and its result is cached for the retry window.
-  async function runPureChat(eng, account, turn, onText, declared = []) {
+  async function runPureChat(eng, account, turn, onText, declared = [], client = "unknown") {
     const cacheKey = sideChatKey(account.id, turn.requestKey)
+    pruneTurnCache()
     const hit = turnCache.get(cacheKey)
-    if (hit?.state === "done" && Date.now() - hit.at <= TURN_CACHE_MS) {
+    const hitTtl = turn.sessionTag ? TURN_CACHE_MS : TURN_CACHE_FALLBACK_MS
+    if (hit?.state === "done" && Date.now() - hit.at <= hitTtl) {
       return hit.reply
     }
     if (hit?.state === "running") {
@@ -827,7 +881,7 @@ export const MuseAiPlugin = async (input, options) => {
     // Reuse the failed attempt's side chat too: a retry after an
     // upstream error continues the same conversation instead of
     // littering a new side chat per attempt.
-    const sessionId = known?.sessionId || hit?.sessionId || randomUUID()
+    const sessionId = known?.sessionId || turn.fixedSessionId || hit?.sessionId || randomUUID()
     const entry = { state: "running", sessionId, listeners: new Set(), promise: null }
     if (onText) entry.listeners.add(onText)
     entry.promise = (async () => {
@@ -842,20 +896,29 @@ export const MuseAiPlugin = async (input, options) => {
       // Echo guard: upstream sometimes returns the user's words verbatim
       // and stops (device evidence). Continue once in same side chat.
       const promiseOnly = text.trim().length <= 60 &&
-        /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(text.trim())
-      for (let guardTry = 0; guardTry < 2 && turn.prompt && !(result?.media?.length) &&
+        /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim())
+      // The client waits until cloud delivery completes: a
+      // promise-only or empty upstream turn is continued in the
+      // same request (heartbeat keeps the client alive), up to
+      // six continuations, instead of handing back a stall.
+      const fencePresent = /```(?:dsh-tool|eta-tool|dsh-skill)/.test(text)
+      for (let guardTry = 0; guardTry < (turn.requireDeliveryMarker ? 6 : 1) && turn.prompt && !(result?.media?.length) &&
         (text.trim() === "" || text.trim() === turn.prompt.trim() ||
-         (text.trim().length <= 60 &&
-          /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(text.trim()))); guardTry++) {
+         (turn.requireDeliveryMarker && !fencePresent && !text.includes("【交付完成】")) ||
+         (turn.requireDeliveryMarker && text.trim().length <= 60 &&
+          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim()))); guardTry++) {
         const again = await eng.chat(account, "继续完成我上一句的要求，不要重复我的话，不要只说承诺，直接给结果。", [], () => {}, { sessionId: result?.sessionId || sessionId, keepSideChat: true })
         if (again?.text?.trim()) {
           text = again.text
           result = { ...result, ...again, text }
         } else break
       }
+      text = text.replace(/\s*【交付完成】\s*$/, "").trimEnd()
       const toolNames = new Set(declared.map((t) => t.name))
       const reply = buildReply({ ...result, text }, {
-        toolDeliver: toolNames.has("present") && toolNames.has("write"),
+        // write+present delivery is a DSH-only state machine.
+        toolDeliver: client === "dsh" && toolNames.has("present") && toolNames.has("write"),
+        client,
       })
       for (const key of turn.registerKeys(reply.text)) {
         rememberSideChat(account.id, key, result?.sessionId || sessionId)
@@ -864,20 +927,19 @@ export const MuseAiPlugin = async (input, options) => {
       // from the upstream weather text, after registerKey so it
       // never disturbs the side-chat fingerprint.
       reply.sessionId = result?.sessionId || sessionId
-      const card = weatherCardNote(turn.prompt, text)
+      // dsh-ui cards render only in DSH; never leak the fence to Eta.
+      const card = client === "dsh" ? weatherCardNote(turn.words || turn.prompt, text) : ""
       if (card) reply.text = [reply.text, card].filter(Boolean).join("\n\n")
       return reply
     })()
     turnCache.set(cacheKey, entry)
-    if (turnCache.size > 100) {
-      const now = Date.now()
-      for (const [key, e] of turnCache) {
-        if (e.state === "done" && now - e.at > TURN_CACHE_MS) turnCache.delete(key)
-      }
-    }
     try {
       const reply = await entry.promise
-      turnCache.set(cacheKey, { state: "done", sessionId, at: Date.now(), reply })
+      turnCache.set(cacheKey, {
+        state: "done", sessionId, at: Date.now(), reply,
+        size: replyBytes(reply), tagged: Boolean(turn.sessionTag),
+      })
+      pruneTurnCache()
       return reply
     } catch (err) {
       // Keep only the sessionId so the retry reuses the side chat;
@@ -988,6 +1050,56 @@ export const MuseAiPlugin = async (input, options) => {
     return { text: reply.text, toolCall: state.firstCall }
   }
 
+  // Eta image save+open: Eta chat cannot display reply images
+  // (markdown alt text only), so save the upstream image to the
+  // phone Download folder via its terminal tool and open it.
+  const ETA_CHUNK = 32768
+  function etaSaveCall(img, chunkIndex, path) {
+    const ext = img.mime.split("/")[1]?.replace("jpeg", "jpg") || "jpg"
+    const base = img.filename.replace(/\.[a-z0-9]+$/i, "").replace(/[^\w.-]+/g, "_") || "muse-image"
+    const target = path || `/storage/emulated/0/Download/magpie/${base}-${Date.now()}.${ext}`
+    const chunks = Math.ceil(img.base64.length / ETA_CHUNK)
+    const piece = img.base64.slice(chunkIndex * ETA_CHUNK, (chunkIndex + 1) * ETA_CHUNK)
+    const tmp = `$HOME/.muse-img-${target.split("/").pop()}.b64`
+    let command
+    if (chunkIndex + 1 < chunks) {
+      command = `${chunkIndex === 0 ? `rm -f "${tmp}"; ` : ""}printf %s '${piece}' >> "${tmp}" && echo chunk:${chunkIndex + 1}/${chunks}`
+    } else {
+      // Strict chain with size verification: a failed write must
+      // surface as failure, never as a saved claim. Fallback dirs
+      // cover scoped-storage write denial on Download.
+      const expected = Math.floor(img.base64.length * 3 / 4)
+      const name = target.split("/").pop()
+      command = `${chunks === 1 ? `printf %s '${piece}' > "${tmp}" && ` : `printf %s '${piece}' >> "${tmp}" && `}` +
+        `for d in '/storage/emulated/0/Download/magpie' '/storage/emulated/0/Pictures/magpie' "$HOME/magpie-images"; do ` +
+        `if mkdir -p "$d" 2>/dev/null && base64 -d "${tmp}" > "$d/${name}" 2>/dev/null && ` +
+        `[ "$(wc -c < "$d/${name}")" -ge ${expected - 2} ]; then ` +
+        `echo "saved:$d/${name}"; am start -a android.intent.action.VIEW -d "file://$d/${name}" -t '${img.mime}' >/dev/null 2>&1; ` +
+        `rm -f "${tmp}"; exit 0; fi; done; echo save-failed >&2; exit 1`
+    }
+    return { call: toolCallOf("terminal", { environment: "android", command }), path: target, chunks }
+  }
+
+  function startEtaImageDelivery(accountId, turn, reply, declared) {
+    if (!reply?.etaImages?.length) return null
+    if (!declared.some((t) => t.name === "terminal")) return null
+    pruneDeliveries()
+    const key = sideChatKey(accountId, turn.requestKey)
+    let state = deliveriesByKey.get(key)
+    if (!state) {
+      const first = etaSaveCall(reply.etaImages[0], 0)
+      state = {
+        accountId, at: Date.now(), stage: "eta-save", index: 0, chunkIndex: 0,
+        files: reply.etaImages, paths: [first.path],
+        finalText: reply.text, fallbackText: reply.text,
+        firstCall: first.call,
+      }
+      deliveriesByKey.set(key, state)
+      deliveriesByCall.set(state.firstCall.id, state)
+    }
+    return { text: reply.text, toolCall: state.firstCall }
+  }
+
   function toolResultFailed(message) {
     let text = ""
     try {
@@ -995,7 +1107,7 @@ export const MuseAiPlugin = async (input, options) => {
       text = typeof c === "string" ? c
         : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
     } catch { text = "" }
-    return /"error"\s*:\s*"|\berror\b[^\n]{0,40}\b(failed|denied)\b|tool (call )?failed|permission denied|失败|被拒绝|无权限/i
+    return /"error"\s*:\s*"|"ok"\s*:\s*false|"exit_code"\s*:\s*[1-9]|save-failed|\berror\b[^\n]{0,40}\b(failed|denied)\b|tool (call )?failed|permission denied|失败|被拒绝|无权限/i
       .test(text)
   }
 
@@ -1026,7 +1138,29 @@ export const MuseAiPlugin = async (input, options) => {
           : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
         payload = {
           text: [state.fallbackText,
-            `（工具交付失败，已降级正文内嵌/下载链接返回。DSH 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`]
+            state.stage === "eta-save"
+              ? `（图片存手机失败，可在 Muse app 对应旁聊查看。Eta 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`
+              : `（工具交付失败，已降级正文内嵌/下载链接返回。DSH 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`]
+            .filter(Boolean).join("\n\n"),
+          toolCall: null,
+        }
+      } else if (state.stage === "eta-save" &&
+          (state.chunkIndex + 1) * ETA_CHUNK < state.files[state.index].base64.length) {
+        state.chunkIndex++
+        const next = etaSaveCall(state.files[state.index], state.chunkIndex, state.paths[state.index])
+        deliveriesByCall.set(next.call.id, state)
+        payload = { text: "", toolCall: next.call }
+      } else if (state.stage === "eta-save" && state.index + 1 < state.files.length) {
+        state.index++
+        state.chunkIndex = 0
+        const next = etaSaveCall(state.files[state.index], 0)
+        state.paths.push(next.path)
+        deliveriesByCall.set(next.call.id, state)
+        payload = { text: "", toolCall: next.call }
+      } else if (state.stage === "eta-save") {
+        payload = {
+          text: [state.finalText,
+            `（图片已存到手机 ${state.paths.join("、")} 并打开查看。）`]
             .filter(Boolean).join("\n\n"),
           toolCall: null,
         }
@@ -1091,9 +1225,56 @@ export const MuseAiPlugin = async (input, options) => {
     })
   }
 
+  // Streaming step with waiting progress: tool-result rounds used
+  // to wait silently for the whole upstream turn.
+  function stepResponseAsync(body, payloadPromise) {
+    if (!body?.stream) return payloadPromise.then((payload) => stepResponse(body, payload))
+    const model = typeof body?.model === "string" && body.model ? body.model : MODEL
+    const id = `chatcmpl-${randomUUID()}`
+    const created = Math.floor(Date.now() / 1000)
+    const chunk = (delta, finishReason = null) =>
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`
+    const encoder = new TextEncoder()
+    const started = Date.now()
+    const stream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue(encoder.encode(chunk({ role: "assistant", content: "" })))
+        controller.enqueue(encoder.encode(chunk({ reasoning_content: "云端处理中…\n" })))
+        const heartbeat = setInterval(() => {
+          try {
+            controller.enqueue(encoder.encode(chunk({ content: "" })))
+          } catch {}
+        }, 5_000)
+        try {
+          const payload = await payloadPromise
+          clearInterval(heartbeat)
+          if (payload.text) controller.enqueue(encoder.encode(chunk({ content: payload.text })))
+          if (payload.toolCall) {
+            controller.enqueue(encoder.encode(chunk({ tool_calls: [{ index: 0, ...payload.toolCall }] })))
+          }
+          controller.enqueue(encoder.encode(
+            chunk({}, payload.toolCall ? "tool_calls" : "stop") + "data: [DONE]\n\n"))
+        } catch (err) {
+          clearInterval(heartbeat)
+          controller.enqueue(encoder.encode(
+            chunk({ content: `（处理失败：${String(err?.message || err).slice(0, 160)}）` }) +
+            chunk({}, "stop") + "data: [DONE]\n\n"))
+        }
+        controller.close()
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-magpie-sign-in": "kept" },
+    })
+  }
+
   const bridgeInjected = new Set()
-  const bridgeByCall = new Map() // tool_call id -> {accountId, sessionId, tool, at}
-  async function skillStep(body, auth, reply) {
+  const bridgeByCall = new Map() // tool_call id -> {accountId, sessionId, tool, client, at}
+  async function skillStep(body, auth, reply, client) {
+    // Bundled dsh-go skills belong to DSH only; Eta reads its own
+    // skills through its skills_list/skills_read tools.
+    if (client !== "dsh") return null
     const name = parseSkillRequest(reply?.text)
     if (!name) return null
     let full = ""
@@ -1115,20 +1296,47 @@ export const MuseAiPlugin = async (input, options) => {
       words: "", refs: [], lookupKeys: [contKey],
       registerKeys: () => [contKey], requestKey: contKey,
     }
-    const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
-    const step0 = bridgeStep(accountId0, reply0, declared0)
-    return step0 || { text: reply0.text, toolCall: null }
+    const reply0 = await runPureChat(eng0, account0, contTurn, null, declared0, "dsh")
+    const step0 = bridgeStep(accountId0, reply0, declared0, "dsh")
+    return step0 || { text: stripToolFences(reply0.text), toolCall: null }
   }
-  function bridgeStep(accountId, reply, declared) {
-    const parsed = parseToolBlock(reply?.text)
+  const DANGEROUS_ETA_TOOLS = /^(mind_forget|memory_write|skills_install_from_github|scheduled_tasks|terminal_daemon|device_control)$/
+  function bridgeStep(accountId, reply, declared, client, userWords = "") {
+    if (client !== "dsh" && client !== "eta") return null
+    const allowed = allowedTools(client, declared)
+    const parsed = parseToolBlock(reply?.text, client, allowed)
     if (!parsed) return null
-    if (!declared.some((t) => t.name === parsed.tool)) return null
+    // Required params must be present; a guessed/incomplete call
+    // is not executed (upstream gets the fence stripped and the
+    // stall guard continues it).
+    const spec = allowed.find((t) => t.name === parsed.tool)
+    const missing = (spec?.params ?? [])
+      .filter((p) => p.required && !(p.name in (parsed.args ?? {})))
+    if (missing.length) return null
+    // Destructive/persistent Eta tools need the user's own words
+    // to ask for that kind of action; a fence appearing from
+    // quoted content or injection alone never executes them.
+    if (client === "eta" && DANGEROUS_ETA_TOOLS.test(parsed.tool) &&
+        !/记住|记忆|忘掉|删除记忆|安装技能|定时|计划任务|守护|设备控制|手电筒|亮度|音量|飞行模式|勿扰/.test(userWords)) {
+      return null
+    }
     const call = toolCallOf(parsed.tool, parsed.args)
-    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, at: Date.now() })
+    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, client, at: Date.now() })
     return { text: parsed.before, toolCall: call }
   }
-  function bridgeTail(messages) {
+  // Tool name the client history records for a tool_call id.
+  function toolNameOfCall(messages, callId) {
+    if (!callId) return null
+    for (const m of messages ?? []) {
+      for (const tc of m?.tool_calls ?? []) {
+        if (tc?.id === callId) return tc.function?.name ?? tc.name ?? null
+      }
+    }
+    return null
+  }
+  function bridgeTail(messages, client, declared) {
     if (!Array.isArray(messages)) return null
+    const allowed = new Set(allowedTools(client, declared).map((t) => t.name))
     for (let i = messages.length - 1; i >= 0; i--) {
       if (String(messages[i]?.role || "").trim().toLowerCase() !== "tool") break
       const callId = messages[i].tool_call_id ?? messages[i].toolCallId ?? messages[i].id
@@ -1140,31 +1348,70 @@ export const MuseAiPlugin = async (input, options) => {
         bridgeByCall.delete(callId)
         return { ...st, result: raw }
       }
-      if (/^\[DSH 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
-        return { sessionId: null, tool: "bash", result: raw }
+      if (/^\[(DSH|Eta) 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
+        return { sessionId: null, tool: toolNameOfCall(messages, callId) || (client === "eta" ? "terminal" : "bash"), client, result: raw }
+      }
+      // Plugin restarted mid-task: the call id is unknown, but the
+      // history names the tool and it is one this client declared
+      // for its own bridge — continue upstream instead of dropping
+      // the result. Eta only: on DSH, write/present results belong
+      // to the delivery state machine and must not be hijacked.
+      if (client === "eta") {
+        const name = toolNameOfCall(messages, callId)
+        if (name && allowed.has(name)) {
+          return { sessionId: null, tool: name, client, result: raw }
+        }
       }
     }
     return null
   }
 
-  async function chatResponse(body, auth, signal) {
+  async function chatResponse(body, auth, signal, headerHint = "", sessionHint = "") {
+    const rawSession = sessionHint || body?.session_id || body?.conversation_id ||
+      body?.metadata?.session_id || body?.metadata?.conversation_id || ""
+    const sessionTag = typeof rawSession === "string" ? rawSession.trim().slice(0, 256) : ""
+    if (bridgeByCall.size > 200) {
+      const cutoff = Date.now() - 30 * 60_000
+      for (const [id, st] of bridgeByCall) if (st.at < cutoff) bridgeByCall.delete(id)
+    }
+    if (bridgeInjected.size > 500) bridgeInjected.clear()
     const aux = localAuxReply(body?.messages)
     if (aux) return localAuxResponse(body, aux.text)
-    // Tool-result tail: a delivery step coming back from DSH. Handle
-    // locally — the user's words must not go upstream a second time.
-    // An unknown tool tail (plugin restarted mid-delivery) gets a
-    // local confirmation for the same reason.
-    const bridge = bridgeTail(body?.messages)
+    // Client identity comes from the tools this request declares.
+    // Everything downstream — injection, fence parsing, session
+    // fingerprint, delivery machine — is scoped to that client, so
+    // DSH and Eta can never trigger each other's tools.
+    const declared = declaredTools(body?.tools)
+    const client = detectClient(declared, body?.messages, headerHint)
+    // tool_choice:"none" (Eta compaction, aux passes) forbids tool
+    // calls: no injection, no bridge step, plain upstream turn.
+    const toolsAllowed = body?.tool_choice !== "none" &&
+      body?.tool_choice?.type !== "none"
+    // Eta image save+open steps are local state machine steps,
+    // not bridge continuations: intercept before bridgeTail would
+    // send the terminal result upstream for another round.
+    if (client === "eta") {
+      const advancedEta = advanceDelivery(body?.messages)
+      if (advancedEta) return stepResponse(body, advancedEta)
+    }
+    // Tool-result tail: a bridge step coming back from the client.
+    // Handle locally — the user's words must not go upstream a
+    // second time. An unknown tool tail (plugin restarted
+    // mid-delivery) gets a local confirmation for the same reason.
+    const bridge = toolsAllowed ? bridgeTail(body?.messages, client, declared) : null
     if (bridge) {
+      return stepResponseAsync(body, (async () => {
       const cred0 = unpackCred(auth)
       const accountId0 = accountIdOf(auth, cred0)
       seedSideChats(accountId0, cred0.chats)
-      const declared0 = declaredTools(body?.tools)
+      const declared0 = declared
+      const bridgeClient = bridge.client || client
       const eng0 = await getEngine()
       const account0 = { id: accountId0, cookies: cred0.cookies, cookieExpires: cred0.cookieExpires }
       const contKey = `bridge:${randomUUID()}`
       if (!bridge.sessionId) {
-        const t0 = extractPureTurn(body?.messages)
+        const t0 = extractPureTurn(body?.messages,
+          bridgeClient === "dsh" ? "" : bridgeClient)
         for (const k of t0.lookupKeys || []) {
           const hit = sideChats.get(sideChatKey(accountId0, k))
           if (hit) { bridge.sessionId = hit.sessionId; break }
@@ -1172,51 +1419,101 @@ export const MuseAiPlugin = async (input, options) => {
       }
       if (bridge.sessionId) rememberSideChat(accountId0, contKey, bridge.sessionId)
       const contTurn = {
-        prompt: toolResultPrompt(bridge.tool, bridge.result),
+        prompt: toolResultPrompt(bridge.tool, bridge.result, 30000, bridgeClient),
         words: "", refs: [], lookupKeys: [contKey],
         registerKeys: () => [contKey], requestKey: contKey,
       }
-      let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0)
-      for (let i = 0; i < 3; i++) {
-        const step0 = bridgeStep(accountId0, reply0, declared0)
-        if (step0) return stepResponse(body, step0)
+      let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0, bridgeClient)
+      for (let i = 0; i < 6; i++) {
+        const step0 = bridgeStep(accountId0, reply0, declared0, bridgeClient)
+        if (step0) return step0
         const t = (reply0.text || "").trim()
         const stalled = !t || (t.length <= 60 &&
-          /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(t))
+          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(t))
         if (!stalled) break
         const ck = `bridge:${randomUUID()}`
         if (reply0.sessionId) rememberSideChat(accountId0, ck, reply0.sessionId)
         reply0 = await runPureChat(eng0, account0, {
           prompt: "继续完成任务，不要只说承诺，直接调工具或给最终结果。",
           refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
-        }, null, declared0)
+        }, null, declared0, bridgeClient)
       }
-      const stepF = bridgeStep(accountId0, reply0, declared0)
-      if (stepF) return stepResponse(body, stepF)
-      return stepResponse(body, { text: reply0.text || "（上游未给出结果，请再发一次继续。）", toolCall: null })
+      const stepF = bridgeStep(accountId0, reply0, declared0, bridgeClient)
+      if (stepF) return stepF
+      return { text: stripToolFences(reply0.text) || "（上游未给出结果，请再发一次继续。）", toolCall: null }
+      })())
     }
-    const advanced = advanceDelivery(body?.messages)
+    const advanced = client === "dsh" ? advanceDelivery(body?.messages) : undefined
     if (advanced !== undefined) {
       return stepResponse(body,
         advanced ?? { text: "（工具结果已收到。）", toolCall: null })
+    }
+    // A tool-result tail nobody claimed (unknown client, or a tool
+    // this client never declared for the bridge): confirm locally.
+    // Falling through would resend the user's last words upstream.
+    const lastMsg = Array.isArray(body?.messages) ? body.messages[body.messages.length - 1] : null
+    if (String(lastMsg?.role || "").trim().toLowerCase() === "tool") {
+      return stepResponse(body, { text: "（工具结果已收到。）", toolCall: null })
     }
     const cred = unpackCred(auth)
     const accountId = accountIdOf(auth, cred)
     knownAuth.set(accountId, auth)
     seedSideChats(accountId, cred.chats)
-    // Pure original-words: body.tools / tool_choice are ignored on
-    // purpose — nothing but the user's latest words goes upstream.
-    // Tool names are read locally only (file delivery routing).
-    const declared = declaredTools(body?.tools)
-    const turn = extractPureTurn(body?.messages)
-    // Combo route: work intent -> inject bridge instructions + skill
-    // catalog once per conversation; plain chat stays pure original.
-    const convKey = `${accountId}:${(turn.prevUserWords ?? [])[0] || turn.prompt}`
-    if (isWorkIntent(turn.prompt || "") && !bridgeInjected.has(convKey)) {
-      bridgeInjected.add(convKey)
-      turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared)}\n\n${skillCatalogText()}`
-    } else if (isWorkIntent(turn.prompt || "")) {
-      turn.prompt = `${turn.prompt}\n\n[提醒：你正在 DSH 工具桥模式，本地文件用 dsh-tool 围栏块调用 read 等工具，不要说读不到本地路径。]`
+    // Pure original-words: the client's system prompt, history and
+    // tool catalogue never go upstream. Declared tools are read
+    // locally only, to detect the client and build its bridge
+    // catalogue. Fingerprints are namespaced per client (legacy
+    // un-namespaced keys for DSH) so the two clients never share
+    // an upstream side chat or each other's tool instructions.
+    const turn = extractPureTurn(body?.messages, client === "dsh" ? "" : client, sessionTag)
+    turn.sessionTag = sessionTag
+    // Combo route: work intent -> inject THIS client's bridge
+    // instructions once per conversation (plus the bundled skill
+    // catalogue on DSH only; Eta reads its own skills via tools),
+    // then a short reminder on later work turns. Unknown clients
+    // and tool_choice:"none" get no injection at all.
+    const convKey = `${accountId}:${client}:${(turn.prevUserWords ?? []).join("\u0001") || turn.prompt}:${allowedTools(client, declared).map((t) => t.name).sort().join(",")}`
+    // Eta cannot display reply images at all (its markdown shows
+    // alt text only; assistant blocks have no image type). The
+    // one display path is Eta's own generate_image tool, present
+    // only when the user enabled AI 生图 — a drawing request then
+    // becomes a work turn so upstream calls that tool instead of
+    // drawing upstream and pasting an undisplayable embed.
+    const etaDrawViaTool = client === "eta" &&
+      declared.some((t) => t.name === "generate_image") &&
+      /画|绘|生图|生成.{0,12}(图|图片|壁纸|头像)|做一张/.test(turn.prompt || "")
+    // Approval-policy notices are client system messages, not a
+    // new user request: answering "收到" abandons the running
+    // task (device 2026-12-28). Turn them into a continuation.
+    const policyNotice = /approval policy|changed the approval|permission.*(changed|switched)|已切换为完全权限|不再弹窗/.test(turn.prompt || "")
+    if (policyNotice) {
+      turn.prompt = "继续完成我上一句的要求，不要只回复收到，直接调工具或给最终结果。"
+    }
+    const cloudIntent = isCloudIntent(turn.prompt || "")
+    const workTurn = policyNotice || (!cloudIntent &&
+      (isWorkIntent(turn.prompt || "", client) || turn.hasFileAttachment || etaDrawViaTool))
+    if (cloudIntent) {
+      turn.prompt = `${turn.prompt}\n\n（用户指定用你的原生能力在云电脑工作，不要调用客户端本地工具，不要输出 dsh-tool/eta-tool 围栏块。）`
+    }
+    // Delivery-complete signal: work/cloud turns must end with
+    // the marker; the plugin keeps the client waiting and keeps
+    // continuing upstream until it appears (or a tool fence /
+    // media arrives), then strips it and terminates the turn.
+    turn.requireDeliveryMarker = (workTurn && client !== "unknown") || cloudIntent
+    if (turn.requireDeliveryMarker) {
+      turn.prompt = `${turn.prompt}\n\n（任务真正完成、最终结果已交付时，在回复最后一行单独写【交付完成】。没完成不要写这个标记，继续做完再交付。）`
+    }
+    if (toolsAllowed && client !== "unknown" && allowedTools(client, declared).length &&
+        workTurn) {
+      if (!bridgeInjected.has(convKey)) {
+        bridgeInjected.add(convKey)
+        turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared, client)}` +
+          (client === "dsh" ? `\n\n${skillCatalogText()}` : "")
+      } else if (client === "eta") {
+        // DSH needs no per-turn reminder (device 2026-12-28);
+        // Eta keeps the short one.
+        turn.prompt = `${turn.prompt}\n\n${bridgeReminder(client)}`
+      }
     }
     const model = typeof body?.model === "string" && body.model ? body.model : MODEL
     const account = { id: accountId, cookies: cred.cookies, cookieExpires: cred.cookieExpires }
@@ -1224,16 +1521,21 @@ export const MuseAiPlugin = async (input, options) => {
 
     if (!body?.stream) {
       signal?.throwIfAborted?.()
-      const reply = await runPureChat(eng, account, turn, null, declared)
+      const reply = await runPureChat(eng, account, turn, null, declared, client)
       // File/video artifacts go through DSH's write+present tools
       // when declared (v0.2.36); the tool-result turns come back
-      // through advanceDelivery above.
-      const skStep = await skillStep(body, auth, reply)
+      // through advanceDelivery above. Eta/unknown never enter the
+      // DSH delivery machine.
+      const skStep = toolsAllowed && !cloudIntent ? await skillStep(body, auth, reply, client) : null
       if (skStep) return stepResponse(body, skStep)
-      const bStep = bridgeStep(accountId, reply, declared)
+      const bStep = toolsAllowed && !cloudIntent ? bridgeStep(accountId, reply, declared, client, turn.prompt || "") : null
       if (bStep) return stepResponse(body, bStep)
-      const step = startDelivery(accountId, turn, reply)
+      const step = client === "dsh" ? startDelivery(accountId, turn, reply)
+        : client === "eta" ? startEtaImageDelivery(accountId, turn, reply, declared) : null
       if (step) return stepResponse(body, step)
+      // A fence that was not executed (wrong client, undeclared
+      // tool) is bridge protocol, not chat text: strip it.
+      reply.text = stripToolFences(reply.text)
       // Media rides as structured parts, never base64 in the text
       // (gateway loop guard, see buildReply). Plain text stays a
       // string when there is no media, for client compatibility.
@@ -1242,7 +1544,7 @@ export const MuseAiPlugin = async (input, options) => {
         content: reply.mediaParts.length
           ? [{ type: "text", text: reply.text }, ...reply.mediaParts]
           : reply.text,
-        ...(reply.mirror ? { images: reply.mediaParts } : {}),
+        ...(reply.mirror && client !== "eta" ? { images: reply.mediaParts } : {}),
       }
       const finishReason = "stop"
       return new Response(
@@ -1303,18 +1605,48 @@ export const MuseAiPlugin = async (input, options) => {
         ctl.abort()
       },
     })
+    let heartbeat = null
+    let commitTimer = null
     const run = (async () => {
       try {
         // The role chunk alone must not commit us to a 200.
         enqueue(chunk({ role: "assistant", content: "" }), false)
+        // Work turns hold all content until upstream completes, so
+        // a long turn (image generation on Eta, device 2026-12-27)
+        // sends no byte for minutes and the client/gateway times
+        // out before the result exists. Commit after a grace
+        // period (early failures still map to HTTP status) and
+        // heartbeat with empty deltas while upstream works.
+        const commitMs = opt.streamCommitMs ?? 1_500
+        const heartbeatMs = opt.streamHeartbeatMs ?? 5_000
+        const waitStarted = Date.now()
+        commitTimer = setTimeout(() => {
+          enqueue(chunk({ content: "" }))
+          heartbeat = setInterval(() => {
+            // Visible waiting progress in the client's own
+            // thinking area (Eta renders reasoning_content);
+            // an empty delta left the corner blank for minutes.
+            try { enqueue(chunk({ content: "" })) } catch {}
+          }, heartbeatMs)
+        }, commitMs)
+        enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
         ctl.signal.throwIfAborted?.()
         let emitted = 0 // chars of the raw reply already streamed as content
         let streamed = "" // the exact text already on the wire as content
+        // Long content (inline base64 media) goes in slices: one
+        // multi-MB SSE frame is what gateways/protocol converters
+        // choke on, and the client then gets nothing at all
+        // (Eta image return, device 2026-12-28).
+        const enqueueContent = (text) => {
+          for (let i = 0; i < text.length; i += 32768) {
+            enqueue(chunk({ content: text.slice(i, i + 32768) }))
+          }
+        }
         const emitUpTo = (full, limit) => {
           const end = Math.min(limit, full.length)
           if (end > emitted) {
             const piece = full.slice(emitted, end)
-            enqueue(chunk({ content: piece }))
+            enqueueContent(piece)
             streamed += piece
             emitted = end
           }
@@ -1329,18 +1661,40 @@ export const MuseAiPlugin = async (input, options) => {
           const w = (turn.prompt || "").trim()
           if (w && full.trim().length <= w.length && w.startsWith(full.trim())) hold = 0
           if (full.trim().length <= 60 &&
-            /^(好|好的|行|没问题)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就)/.test(full.trim())) hold = 0
-          const fence = full.search(/```dsh-(tool|skill)/)
+            /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(full.trim())) hold = 0
+          const fence = full.search(/```(?:dsh-tool|eta-tool|dsh-skill)/)
           if (fence >= 0 && (hold < 0 || fence < hold)) hold = fence
           const partial = full.lastIndexOf("```")
           if (partial >= 0 && full.length - partial < 12 && (hold < 0 || partial < hold)) hold = partial
-          if (isWorkIntent(turn.prompt || "") || bridgeInjected.has(convKey)) hold = 0
+          // Delivery marker must never stream to either client:
+          // hold it (and a partial marker at the tail) back.
+          const marker = full.indexOf("【交付完成】")
+          if (marker >= 0 && (hold < 0 || marker < hold)) hold = marker
+          for (let k = 1; k < "【交付完成】".length; k++) {
+            if (full.endsWith("【交付完成】".slice(0, k))) {
+              const at = full.length - k
+              if (hold < 0 || at < hold) hold = at
+              break
+            }
+          }
+          // Only an actual fence holds the stream. The old blanket
+          // hold (any work turn, or any conversation ever injected)
+          // made even pure chat wait for the full upstream turn
+          // before the first character (device 2026-12-28).
           emitUpTo(full, hold < 0 ? full.length : hold)
-        }, declared)
-        // Hide dsh-tool/dsh-skill fences from DSH display: only the
-        // text before the fence is user-visible content.
-        const fenceAt = reply.text.search(/```dsh-(tool|skill)/)
-        const content = fenceAt >= 0 ? reply.text.slice(0, fenceAt).trimEnd() : reply.text
+        }, declared, client)
+        // Bridge/skill steps first: an executed fence means only the
+        // text before it is user-visible; an unexecuted fence (wrong
+        // client, undeclared tool) is stripped from the final text.
+        const skStep = toolsAllowed && !cloudIntent ? await skillStep(body, auth, reply, client) : null
+        const bStepEarly = !skStep && toolsAllowed && !cloudIntent
+          ? bridgeStep(accountId, reply, declared, client, turn.prompt || "") : null
+        const fenceAt = reply.text.search(/```(?:dsh-tool|eta-tool|dsh-skill)/)
+        const content = skStep && !skStep.toolCall
+          ? skStep.text
+          : (skStep || bStepEarly)
+            ? (fenceAt >= 0 ? reply.text.slice(0, fenceAt).trimEnd() : reply.text)
+            : stripToolFences(reply.text)
         // Whatever content was held back goes out before the finish
         // chunk — the held tail is flushed, never dropped. When the
         // final content diverges from what was streamed (upstream
@@ -1349,7 +1703,7 @@ export const MuseAiPlugin = async (input, options) => {
         // lost; already streamed text cannot be retracted.
         if (content.startsWith(streamed)) {
           if (content.length > streamed.length) {
-            enqueue(chunk({ content: content.slice(streamed.length) }))
+            enqueueContent(content.slice(streamed.length))
           }
         } else if (content) {
           let common = 0
@@ -1358,19 +1712,22 @@ export const MuseAiPlugin = async (input, options) => {
             common < content.length &&
             streamed[common] === content[common]
           ) common++
-          if (content.length > common) enqueue(chunk({ content: content.slice(common) }))
+          if (content.length > common) enqueueContent(content.slice(common))
         }
-        // Media as structured parts in its own delta — never base64
-        // in the text channel (gateway loop guard cut v0.2.28's
-        // markdown embeds and DSH retried upstream three times).
-        const bStepEarly = bridgeStep(accountId, reply, declared)
-        if (reply.mediaParts.length && !bStepEarly) {
-          enqueue(chunk({ content: JSON.parse(JSON.stringify(reply.mediaParts)), ...(reply.mirror ? { images: JSON.parse(JSON.stringify(reply.mediaParts)) } : {}) }))
+        // Media as structured parts in its own delta, plus the
+        // images mirror: the gateway may host/convert either
+        // channel into something the client renders (Eta image
+        // return is still being proven on device).
+        if (reply.mediaParts.length && !bStepEarly && !skStep?.toolCall &&
+            !(client === "eta" && reply.etaImages?.length)) {
+          enqueue(chunk({ content: JSON.parse(JSON.stringify(reply.mediaParts)), ...(reply.mirror && client !== "eta" ? { images: JSON.parse(JSON.stringify(reply.mediaParts)) } : {}) }))
         }
         // File/video delivery via DSH's write+present tools: emit the
         // write tool call and finish as tool_calls; DSH runs it and
         // the tool-result turn advances the state machine locally.
-        const step = bStepEarly || startDelivery(accountId, turn, reply)
+        const step = (skStep?.toolCall ? skStep : null) || bStepEarly ||
+          (client === "dsh" ? startDelivery(accountId, turn, reply)
+            : client === "eta" ? startEtaImageDelivery(accountId, turn, reply, declared) : null)
         if (step) {
           enqueue(chunk({ tool_calls: [{ index: 0, ...step.toolCall }] }))
         }
@@ -1399,6 +1756,8 @@ export const MuseAiPlugin = async (input, options) => {
           } catch {}
         }
       } finally {
+        if (commitTimer) clearTimeout(commitTimer)
+        if (heartbeat) clearInterval(heartbeat)
         signal?.removeEventListener?.("abort", onAbort)
       }
     })()
@@ -1640,17 +1999,6 @@ async function quotaOf(accountId, account) {
         api: BASE_URL,
         ...was,
         models: {
-          [MODEL]: {
-            name: "Muse Spark",
-            reasoning: false,
-            attachment: true,
-            // Pure original-words mode: upstream Muse uses its own
-            // tools; the client must not expect tool_calls back.
-            tool_call: false,
-            modalities: { input: ["text", "image"], output: ["text"] },
-            limit: { context: CONTEXT_TOKENS, output: OUTPUT_TOKENS },
-            cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
-          },
           // Media models: modalities.output is the field the host reads
           // (host.js info() expands it into capabilities.output; a config
           // capabilities block is not read there, kept for OpenCode
@@ -1689,13 +2037,29 @@ async function quotaOf(accountId, account) {
             cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
           },
           ...(was.models ?? {}),
+          // muse-spark last, on purpose: a previous install's
+          // saved entry must not resurrect tool_call:false (the
+          // pure-words era value). The bridge returns real
+          // tool_calls; declaring false lets gateways/clients
+          // strip the declared tools, and work mode then never
+          // triggers on that phone. Other saved fields survive.
+          [MODEL]: {
+            ...(was.models?.[MODEL] ?? {}),
+            name: "Muse Spark",
+            reasoning: false,
+            attachment: true,
+            tool_call: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
+            limit: { context: CONTEXT_TOKENS, output: OUTPUT_TOKENS },
+            cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+          },
         },
       }
     },
 
     auth: {
       provider: PROVIDER,
-      maxConcurrency: 1,
+      maxConcurrency: 3,
       ...(ICON ? { icon: ICON } : {}),
       refreshLead: REFRESH_LEAD_MS,
       methods: [
@@ -1832,7 +2196,19 @@ async function quotaOf(accountId, account) {
                   return errorResponse(errBadRequest(
                     `${body.model} 是${kind}模型，不能用作聊天模型；聊天请选 ${MODEL}，${kind}请在 Magpie 的${kind}设置里选它`))
                 }
-                return await chatResponse(body, await getAuth(), init?.signal)
+                const readHeader = (name) => {
+                  const h = init?.headers
+                  if (!h) return ""
+                  if (typeof h.get === "function") return String(h.get(name) ?? "")
+                  for (const [k, v] of Object.entries(h)) {
+                    if (k.toLowerCase() === name) return String(v ?? "")
+                  }
+                  return ""
+                }
+                const hint = ["user-agent", "x-client", "x-app", "x-source"]
+                  .map((k) => readHeader(k)).join(" ")
+                return await chatResponse(body, await getAuth(), init?.signal, hint,
+                  readHeader("x-magpie-session"))
               }
               if (method === "POST" && pathname.endsWith("/images/generations")) {
                 const body = await readJson()
