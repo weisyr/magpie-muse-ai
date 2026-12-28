@@ -24,7 +24,7 @@
 //   failures here always send x-magpie-sign-in: expired.
 
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/errors.mjs"
@@ -649,9 +649,42 @@ export const MuseAiPlugin = async (input, options) => {
     const mediaParts = []
     const fetched = [] // {kind, mime, size, shape, filename} for the footnote
     const inlineNotes = [] // {text, entry} candidates, guard-checked below
+    const inlineImages = [] // {url, entry, remote, dataUri} — 仅 dsh-go：1 张 Markdown；多张 HTML table 网格
+    const dshGrid = opts.client === "dsh"
     const deliveries = [] // {path, content, filename} for write+present
     const usedNames = new Set()
     let partSkipped = 0 // image/video over the structured-part budget
+    // 工作区展示约定：1 张 Markdown 内联大图；多张 HTML table 网格，
+    // 布局 2→50%×2、3→33%×3、4→50%×2行、≥5→33%×3列，每图一 td。
+    // dsh-go 的 HTML 渲染器不解析 data: base64 的 <img>（会整段当纯文本泄出），
+    // 所以 dsh-go 的图片先落盘共享存储，HTML 里只放绝对路径；落盘失败退回逐张 Markdown。
+    const sharedDir = opt.imageDir ?? (process.env.NODE_TEST_CONTEXT ? "" : "/sdcard/Download/DSH-Go")
+    const saveSharedImage = (data, mime) => {
+      try {
+        if (!sharedDir) return ""
+        if (!existsSync(sharedDir)) mkdirSync(sharedDir, { recursive: true })
+        const ext = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" })[safeMime(mime, "image/jpeg")] || "jpg"
+        const name = `muse-${createHash("sha1").update(data).digest("hex").slice(0, 16)}.${ext}`
+        const dest = path.join(sharedDir, name)
+        if (!existsSync(dest)) writeFileSync(dest, data)
+        return dest
+      } catch (_) {
+        return ""
+      }
+    }
+    const imageBlock = (items) => {
+      if (items.length === 1 || items.some((it) => it.dataUri))
+        return items.map((it) => `![图片](${it.url})`).join("\n\n")
+      const cols = items.length === 4 ? 2 : items.length <= 3 ? items.length : 3
+      const width = cols === 2 ? "50%" : "33%"
+      const rows = []
+      for (let i = 0; i < items.length; i += cols) {
+        const cells = items.slice(i, i + cols).map((it) =>
+          `<td width="${width}"><img src="${it.url}" width="100%"></td>`)
+        rows.push(`<tr>${cells.join("")}</tr>`)
+      }
+      return `<table width="100%" border="0" cellspacing="0" cellpadding="0">${rows.join("")}</table>`
+    }
     for (const file of mediaFiles) {
       // v0.2.32: strip C2PA/XMP/EXIF containers first. Device: a
       // WEBP-only hand-back was refused by the guard self-check —
@@ -705,9 +738,8 @@ export const MuseAiPlugin = async (input, options) => {
         deliveries.push(delivery)
         entry.shape = "DSH 工具交付（write+present）"
       } else if (remote) {
-        notes.push(file.kind === "image"
-          ? `![图片](${remote})`
-          : `[${label}](${remote})`)
+        if (dshGrid && file.kind === "image") inlineImages.push({ url: remote, entry, remote: true })
+        else notes.push(file.kind === "image" ? `![图片](${remote})` : `[${label}](${remote})`)
         entry.shape = "远程链接返回"
       } else if (opts.client === "eta" && file.kind !== "file") {
         // Eta renders inline data-URI media as bare alt text
@@ -726,8 +758,10 @@ export const MuseAiPlugin = async (input, options) => {
           inlineNotes.push({ text: block, entry })
           entry.shape = "正文代码块返回"
         } else if (file.kind === "image") {
-          inlineNotes.push({ entry, text:
-            `![图片](data:${safeMime(file.mime, "image/jpeg")};base64,${Buffer.from(file.data).toString("base64")})` })
+          const saved = dshGrid ? saveSharedImage(file.data, file.mime) : ""
+          const url = saved || `data:${safeMime(file.mime, "image/jpeg")};base64,${Buffer.from(file.data).toString("base64")}`
+          if (dshGrid) inlineImages.push({ entry, remote: false, url, dataUri: !saved })
+          else inlineNotes.push({ entry, text: `![图片](${url})` })
           entry.shape = "正文内嵌返回"
         } else {
           inlineNotes.push({ entry, text:
@@ -755,8 +789,9 @@ export const MuseAiPlugin = async (input, options) => {
     // not inlined: being cut mid-reply costs a client retry and a
     // second upstream generation; an honest note costs neither.
     let inlineRefused = false
-    if (inlineNotes.length) {
-      const candidate = [content, ...notes, ...inlineNotes.map((n) => n.text)]
+    const imageText = inlineImages.length ? imageBlock(inlineImages) : ""
+    if (inlineNotes.length || imageText) {
+      const candidate = [content, ...notes, ...inlineNotes.map((n) => n.text), imageText]
         .filter(Boolean).join("\n\n")
       if (loopGuardRisk(candidate)) {
         inlineRefused = true
@@ -764,8 +799,12 @@ export const MuseAiPlugin = async (input, options) => {
           n.entry.shape = n.entry.kind === "file"
             ? "未内嵌，去 Muse app 对应旁聊下载" : "结构化附件返回"
         }
+        for (const it of inlineImages) {
+          it.entry.shape = it.remote ? "远程链接返回" : "结构化附件返回"
+        }
       } else {
         notes.push(...inlineNotes.map((n) => n.text))
+        if (imageText) notes.push(imageText)
       }
     }
     // Success needs no footnote (v0.2.38); only shapes that did not
