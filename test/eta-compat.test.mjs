@@ -334,7 +334,7 @@ test("Eta 标题请求本地拦截，不上游", async () => {
   assert.equal(engine.calls.length, 0);
 });
 
-test("别人手机：系统标记定性、自然说法触发、旧配置不复活 tool_call:false", async () => {
+test("别人手机：系统标记定性、自然说法触发、旧配置 tool_call:false 保持", async () => {
   // 工具名与签名表对不上（别的版本），系统标记仍能定性
   const oddEta = declaredTools([fn("shell"), fn("file_read"), fn("calendar_event")]);
   assert.equal(detectClient(oddEta, [{ role: "system", content: ETA_SYSTEM }]), "eta");
@@ -352,7 +352,7 @@ test("别人手机：系统标记定性、自然说法触发、旧配置不复�
     "muse-spark": { tool_call: false, custom: 1 },
   } } } };
   await plugin.config(cfg);
-  assert.equal(cfg.provider["muse-ai"].models["muse-spark"].tool_call, true);
+  assert.equal(cfg.provider["muse-ai"].models["muse-spark"].tool_call, false);
   assert.equal(cfg.provider["muse-ai"].models["muse-spark"].custom, 1);
 });
 

@@ -914,13 +914,6 @@ export const MuseAiPlugin = async (input, options) => {
           result = { ...result, ...again, text }
         } else break
       }
-      // DSH cannot display WEBP (device 2026-12-28): ask upstream
-      // once to convert, same request, before replying.
-      if (client === "dsh" && result?.media?.some((m) => m.kind === "image" &&
-          String(m.mime ?? "").toLowerCase() === "image/webp")) {
-        const again = await eng.chat(account, "把刚才生成的图片转成 jpg 格式重新交付，不要 webp。", [], () => {}, { sessionId: result?.sessionId || sessionId, keepSideChat: true })
-        if (again?.media?.length) result = { ...result, ...again, text: again.text?.trim() ? again.text : text }
-      }
       text = text.replace(/\s*【交付完成】\s*$/, "").trimEnd()
       const toolNames = new Set(declared.map((t) => t.name))
       const reply = buildReply({ ...result, text }, {
@@ -1507,9 +1500,6 @@ export const MuseAiPlugin = async (input, options) => {
     // the marker; the plugin keeps the client waiting and keeps
     // continuing upstream until it appears (or a tool fence /
     // media arrives), then strips it and terminates the turn.
-    if (!workTurn && /画|绘|生图|生成.{0,12}(图|图片|壁纸|头像)|做一张/.test(turn.prompt || "")) {
-      turn.prompt = `${turn.prompt}\n\n（图片用 jpg 或 png 格式交付，不要 webp。）`
-    }
     turn.requireDeliveryMarker = (workTurn && client !== "unknown") || cloudIntent
     if (turn.requireDeliveryMarker) {
       turn.prompt = `${turn.prompt}\n\n（任务真正完成、最终结果已交付时，在回复最后一行单独写【交付完成】。没完成不要写这个标记，继续做完再交付。）`
@@ -2059,7 +2049,7 @@ async function quotaOf(accountId, account) {
             name: "Muse Spark",
             reasoning: false,
             attachment: true,
-            tool_call: true,
+            tool_call: false,
             modalities: { input: ["text", "image"], output: ["text"] },
             limit: { context: CONTEXT_TOKENS, output: OUTPUT_TOKENS },
             cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
