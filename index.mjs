@@ -914,6 +914,13 @@ export const MuseAiPlugin = async (input, options) => {
           result = { ...result, ...again, text }
         } else break
       }
+      // DSH cannot display WEBP (device 2026-12-28): ask upstream
+      // once to convert, same request, before replying.
+      if (client === "dsh" && result?.media?.some((m) => m.kind === "image" &&
+          String(m.mime ?? "").toLowerCase() === "image/webp")) {
+        const again = await eng.chat(account, "把刚才生成的图片转成 jpg 格式重新交付，不要 webp。", [], () => {}, { sessionId: result?.sessionId || sessionId, keepSideChat: true })
+        if (again?.media?.length) result = { ...result, ...again, text: again.text?.trim() ? again.text : text }
+      }
       text = text.replace(/\s*【交付完成】\s*$/, "").trimEnd()
       const toolNames = new Set(declared.map((t) => t.name))
       const reply = buildReply({ ...result, text }, {
