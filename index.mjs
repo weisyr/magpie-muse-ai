@@ -685,7 +685,7 @@ export const MuseAiPlugin = async (input, options) => {
         || /<svg[\s>]/i.test(headText)
       const deliverText = (file.kind === "file" || isSvg) ? cleanTextOf(file) : null
       const deliverContent = deliverText ?? (size > 0 ? Buffer.from(file.data).toString("base64") : null)
-      if (opts.toolDeliver && !remote && size > 0 && size <= cap && deliverContent !== null) {
+      if (opts.toolDeliver && !remote && size > 0 && size <= cap && deliverContent !== null && (file.kind === "file" || file.kind === "video" || isSvg)) {
         let name = safeDeliverName(file)
         if (isSvg && !/\.svg$/i.test(name)) name = name.replace(/\.[a-z0-9]+$/i, "") + ".svg"
         if (usedNames.has(name)) {
@@ -1630,7 +1630,7 @@ export const MuseAiPlugin = async (input, options) => {
             try { enqueue(chunk({ content: "" })) } catch {}
           }, heartbeatMs)
         }, commitMs) : null
-        if (client === "eta") enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
+        enqueue(chunk({ reasoning_content: "云端处理中…\n" }))
         ctl.signal.throwIfAborted?.()
         let emitted = 0 // chars of the raw reply already streamed as content
         let streamed = "" // the exact text already on the wire as content
