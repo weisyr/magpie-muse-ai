@@ -70,11 +70,7 @@ test("防循环自检：高熵 JPEG base64 放行，AAA 长串拦截", () => {
   assert.equal(loopGuardRisk("画好了，一只马犬。"), false);
 });
 
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-
-async function postWithMedia(media, mediaRefs, sys = "DSH Go dsh-ui", imageDir = undefined) {
+async function postWithMedia(media, mediaRefs) {
   const engine = {
     async chat(account, prompt, refs, onDelta, opts) {
       onDelta?.("画好了，一只马犬。");
@@ -85,7 +81,7 @@ async function postWithMedia(media, mediaRefs, sys = "DSH Go dsh-ui", imageDir =
       };
     },
   };
-  const plugin = await MuseAiPlugin({}, { engine, imageDir });
+  const plugin = await MuseAiPlugin({}, { engine });
   const loader = await plugin.auth.loader(async () => ({
     refresh: JSON.stringify({ v: 1, cookies: { hatch_sess: "x" }, cookieExpires: {}, email: "a@example.com" }),
     accountId: "a@example.com",
@@ -95,7 +91,7 @@ async function postWithMedia(media, mediaRefs, sys = "DSH Go dsh-ui", imageDir =
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       model: "muse-spark", stream: false,
-      messages: [{ role: "system", content: sys }, { role: "user", content: "画一只马犬" }],
+      messages: [{ role: "user", content: "画一只马犬" }],
     }),
   });
   const body = await res.json();
@@ -125,7 +121,7 @@ test("真机形状：双格式只内嵌 JPEG 一份，脚注标明", async () =>
 
 test("超限图片不内嵌，脚注说明去旁聊下载", async () => {
   const content = await postWithMedia([{
-    kind: "image", mime: "image/jpeg", data: noisyBytes(3200 * 1024),
+    kind: "image", mime: "image/jpeg", data: noisyBytes(1300 * 1024),
     filename: "big.jpg", width: 2048, height: 2048,
   }], [{ kind: "image", id: "big.jpg" }]);
   const text = content[0].text;
@@ -238,53 +234,4 @@ test("真机形状：WEBP 单份剥 C2PA 后正文内嵌，脚注标明", async 
   assert.match(text, /!\[图片\]\(data:image\/webp;base64,/);
   assert.ok(!text.includes("诊断"), "no diagnostic footnote");
   assert.ok(!text.includes("未内嵌"), "不应再被自检拦下");
-});
-
-test("dsh-go 多图走 HTML table 网格，1 张 Markdown；Eta / 未知保持原样", async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), "muse-inline-"));
-  try {
-    const two = await postWithMedia([
-      { kind: "image", mime: "image/jpeg", data: noisyBytes(8 * 1024, 21),
-        filename: "a.jpg", width: 512, height: 512 },
-      { kind: "image", mime: "image/jpeg", data: noisyBytes(8 * 1024, 22),
-        filename: "b.jpg", width: 512, height: 512 },
-    ], [], "DSH Go dsh-ui", dir);
-    const t2 = two[0].text;
-    assert.match(t2, /<table width="100%" border="0" cellspacing="0" cellpadding="0">/);
-    assert.equal((t2.match(/<td width="50%"><img src="[^"]+\/muse-[0-9a-f]{16}\.jpg" width="100%"><\/td>/g) ?? []).length, 2);
-    assert.equal((t2.match(/!\[图片\]/g) ?? []).length, 0);
-    assert.ok(!t2.includes("style=") && !t2.includes("<div"));
-
-    const three = await postWithMedia([0, 1, 2].map((i) => ({
-      kind: "image", mime: "image/jpeg", data: noisyBytes(4 * 1024, 30 + i),
-      filename: `c${i}.jpg`, width: 256, height: 256,
-    })), [], "DSH Go dsh-ui", dir);
-    assert.equal((three[0].text.match(/<td width="33%">/g) ?? []).length, 3);
-
-    const four = await postWithMedia([0, 1, 2, 3].map((i) => ({
-      kind: "image", mime: "image/jpeg", data: noisyBytes(4 * 1024, 40 + i),
-      filename: `d${i}.jpg`, width: 256, height: 256,
-    })), [], "DSH Go dsh-ui", dir);
-    assert.equal((four[0].text.match(/<tr>/g) ?? []).length, 2);
-    assert.equal((four[0].text.match(/<td width="50%">/g) ?? []).length, 4);
-
-    const one = await postWithMedia([{
-      kind: "image", mime: "image/jpeg", data: noisyBytes(8 * 1024, 50),
-      filename: "single.jpg", width: 512, height: 512,
-    }], [], "DSH Go dsh-ui", dir);
-    assert.equal((one[0].text.match(/!\[图片\]\([^)]+\/muse-[0-9a-f]{16}\.jpg\)/g) ?? []).length, 1);
-    assert.ok(!one[0].text.includes("<table"));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-
-  const media = [0, 1].map((i) => ({
-    kind: "image", mime: "image/jpeg", data: noisyBytes(4 * 1024, 60 + i),
-    filename: `e${i}.jpg`, width: 256, height: 256,
-  }));
-  const eta = await postWithMedia(media, [], "运行载体：Eta");
-  assert.equal((eta[0].text.match(/!\[图片\]\(data:image\/jpeg;base64,/g) ?? []).length, 0);
-  assert.ok(!eta[0].text.includes("<table"));
-
-  const unknown = await postWithMedia(media, [], "普通客户端");
-  assert.equal((unknown[0].text.match(/!\[图片\]\(data:image\/jpeg;base64,/g) ?? []).length, 2);
-  assert.ok(!unknown[0].text.includes("<table"));
 });

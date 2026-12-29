@@ -137,7 +137,7 @@ test("低熵文件自检拦截，不内嵌并如实说明", async () => {
 
 test("总量封顶：图片+视频合并计算，超出的不内嵌", async () => {
   const text = await postWithMedia([
-    { kind: "image", mime: "image/jpeg", data: noisyBytes(2800 * 1024, 8),
+    { kind: "image", mime: "image/jpeg", data: noisyBytes(1100 * 1024, 8),
       filename: "a.jpg", width: 1024, height: 1024 },
     { kind: "video", mime: "video/mp4", data: noisyBytes(1500 * 1024, 9),
       filename: "b.mp4" },

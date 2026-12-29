@@ -1,5 +1,5 @@
 {
-  "description": "Muse web-account Magpie plugin: pure original-words chat plus DSH/Eta client tool bridge executed on device",
+  "description": "Muse web-account Magpie plugin: pure original-words chat plus DSH/Eta/Operit2 client tool bridge executed on device",
   "exports": "./index.mjs",
   "files": [
     "index.mjs",
@@ -29,5 +29,5 @@
     "test": "bun test"
   },
   "type": "module",
-  "version": "1.3.9"
+  "version": "1.3.19"
 }

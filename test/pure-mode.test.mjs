@@ -192,7 +192,7 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
     ],
   });
   const body1 = await res1.json();
-  assert.ok(engine.calls[0].prompt.startsWith("帮我画一只黑猫"));
+  assert.equal(engine.calls[0].prompt, "帮我画一只黑猫");
   assert.equal(engine.calls[0].keepSideChat, true);
   assert.equal(body1.choices[0].finish_reason, "stop");
   assert.equal(body1.choices[0].message.tool_calls, undefined);
@@ -203,6 +203,7 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
   assert.match(parts1[0].text, /画好了/);
   assert.match(parts1[0].text, /!\[图片\]\(data:image\/png;base64,/);
   assert.equal(parts1[1].type, "image_url");
+  assert.match(parts1[1].image_url.url, /^data:image\/png;base64,/);
 
   // 第二轮：同一对话复用同一旁聊
   const res2 = await post(loader, {
@@ -216,7 +217,7 @@ test("全链路：只发原话、不返回 tool_calls、finish 恒 stop、旁聊
     ],
   });
   await res2.json();
-  assert.ok(engine.calls[1].prompt.startsWith("再画一只白的"));
+  assert.equal(engine.calls[1].prompt, "再画一只白的");
   assert.equal(engine.calls[1].sessionId, engine.calls[0].sessionId);
 
   // 新对话哪怕首句相同也新开旁聊

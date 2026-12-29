@@ -78,7 +78,7 @@ test("write→present 状态机：tool 回合本地拦截，上游只调一次",
   assert.ok(!choice1.message.content.includes("诊断"));
   assert.ok(!choice1.message.content.includes("规范片段"));
   assert.equal(engine.calls.length, 1);
-  assert.ok(engine.calls[0].startsWith("写个 hello.txt 给我")); // 干活触发词注入工具桥说明
+  assert.equal(engine.calls[0], "写个 hello.txt 给我");
 
   const withWrite = [...base,
     { role: "assistant", content: choice1.message.content, tool_calls: [writeCall] },

@@ -24,14 +24,14 @@
 //   failures here always send x-magpie-sign-in: expired.
 
 import { createHash, randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Kind, errAuth, errBadRequest, kindOf, retryAfterMsOf } from "./lib/errors.mjs"
-import { declaredTools, dedupeMediaFiles, extractPureTurn, localAuxReply, loopGuardRisk, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
+import { declaredTools, dedupeMediaFiles, extractPureTurn, localAuxReply, loopGuardRisk, operitWeatherCardNote, stripMediaMetadata, weatherCardNote } from "./lib/pure.mjs"
 import { cleanUpstreamText, hasUpstreamWidget, holdFrom } from "./lib/tools.mjs"
 import { fetchUsage } from "./lib/usage.mjs"
-import { allowedTools, bridgeInstructions, bridgeReminder, detectClient, isCloudIntent, isWorkIntent, parseSkillRequest, parseToolBlock, skillCatalogText, stripToolFences, toolResultPrompt } from "./lib/bridge.mjs"
+import { allowedTools, bridgeInstructions, bridgeReminder, detectClient, isCloudIntent, isWorkIntent, operitContextExcerpt, parseSkillRequest, parseToolBlock, skillCatalogText, stripToolFences, toolResultPrompt } from "./lib/bridge.mjs"
 
 const PROVIDER = "muse-ai"
 const MODEL = "muse-spark"
@@ -635,7 +635,7 @@ export const MuseAiPlugin = async (input, options) => {
     let content = cleanUpstreamText(raw)
     const notes = []
     if (hasUpstreamWidget(raw)) {
-      notes.push("（上游给了选项按钮，DSH 里点不了，直接回复你的选择即可。）")
+      notes.push("（上游给了选项按钮，这里点不了，直接回复你的选择即可。）")
     }
     if (!content && !result?.media?.length) {
       content = "（上游本轮没有给出可显示的文字，请再发一句。）"
@@ -650,7 +650,11 @@ export const MuseAiPlugin = async (input, options) => {
     const fetched = [] // {kind, mime, size, shape, filename} for the footnote
     const inlineNotes = [] // {text, entry} candidates, guard-checked below
     const inlineImages = [] // {url, entry, remote, dataUri} — 仅 dsh-go：1 张 Markdown；多张 HTML table 网格
-    const dshGrid = opts.client === "dsh"
+    const operit = opts.client === "operit"
+    const imageGrid = operit || opts.client === "dsh"
+    const dshGrid = imageGrid
+    const inlineImageCap = operit ? Math.floor(1.2 * 1024 * 1024) : INLINE_IMAGE_BYTES
+    const inlineTotalCap = operit ? Math.floor(2.4 * 1024 * 1024) : INLINE_TOTAL_BYTES
     const deliveries = [] // {path, content, filename} for write+present
     const usedNames = new Set()
     let partSkipped = 0 // image/video over the structured-part budget
@@ -658,21 +662,55 @@ export const MuseAiPlugin = async (input, options) => {
     // 布局 2→50%×2、3→33%×3、4→50%×2行、≥5→33%×3列，每图一 td。
     // dsh-go 的 HTML 渲染器不解析 data: base64 的 <img>（会整段当纯文本泄出），
     // 所以 dsh-go 的图片先落盘共享存储，HTML 里只放绝对路径；落盘失败退回逐张 Markdown。
-    const sharedDir = opt.imageDir ?? (process.env.NODE_TEST_CONTEXT ? "" : "/sdcard/Download/DSH-Go")
-    const saveSharedImage = (data, mime) => {
+    const sharedDirs = opt.mediaDirs ??
+      (opt.etaImageDirs !== undefined
+        ? (opt.etaImageDirs.length
+          ? { image: opt.etaImageDirs[0], video: opt.etaImageDirs[0], file: opt.etaImageDirs[0] } : null)
+        : opt.imageDir ? { image: opt.imageDir, video: opt.imageDir, file: opt.imageDir }
+        : process.env.NODE_TEST_CONTEXT ? null : SHARED_MEDIA_DIRS)
+    const sharedSaved = new Map()
+    // Save a generated image/video into the unified shared dir
+    // from this process (Magpie on the phone), whatever agent
+    // asked. Hash name: rebuilding the same reply reuses the file.
+    const saveSharedMedia = (file) => {
+      if (sharedSaved.has(file)) return sharedSaved.get(file)
+      let dest = ""
       try {
-        if (!sharedDir) return ""
-        if (!existsSync(sharedDir)) mkdirSync(sharedDir, { recursive: true })
-        const ext = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" })[safeMime(mime, "image/jpeg")] || "jpg"
-        const name = `muse-${createHash("sha1").update(data).digest("hex").slice(0, 16)}.${ext}`
-        const dest = path.join(sharedDir, name)
-        if (!existsSync(dest)) writeFileSync(dest, data)
-        return dest
-      } catch (_) {
-        return ""
-      }
+        const dir = sharedDirs?.[file.kind] ??
+          (file.kind === "file" ? sharedDirs?.image : "")
+        if (dir && file.data?.length) {
+          mkdirSync(dir, { recursive: true })
+          const ext = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+            "image/gif": "gif", "image/svg+xml": "svg", "video/mp4": "mp4",
+            "video/quicktime": "mov", "video/webm": "webm" })[safeMime(file.mime, "")]
+            || (file.kind === "video" ? "mp4" : "jpg")
+          const hash = createHash("sha1").update(file.data).digest("hex").slice(0, 16)
+          const orig = String(file.filename || "").split(/[\\/]/).pop()
+            .replace(/[^\w.-]+/g, "_")
+          const name = file.kind === "file" && orig
+            ? `${hash.slice(0, 8)}-${orig}` : `muse-${hash}.${ext}`
+          dest = path.join(dir, name)
+          if (!existsSync(dest) || statSync(dest).size < file.data.length - 2) {
+            writeFileSync(dest, file.data)
+          }
+          if (statSync(dest).size < file.data.length - 2) dest = ""
+        }
+      } catch (_) { dest = "" }
+      sharedSaved.set(file, dest)
+      return dest
     }
     const imageBlock = (items) => {
+      if (operit) {
+        const cols = items.length === 1 ? 1 : items.length === 4 ? 2 : items.length <= 3 ? items.length : 3
+        const width = cols === 1 ? "100%" : cols === 2 ? "50%" : "33%"
+        const rows = []
+        for (let i = 0; i < items.length; i += cols) {
+          const cells = items.slice(i, i + cols).map((it) =>
+            `<td style="width:${width};padding:2px"><img src="${it.url}" style="max-width:100%;height:auto"></td>`)
+          rows.push(`<tr>${cells.join("")}</tr>`)
+        }
+        return `<html class="info-card"><table width="100%" border="0" cellspacing="0" cellpadding="0">${rows.join("")}</table></html>`
+      }
       if (items.length === 1 || items.some((it) => it.dataUri))
         return items.map((it) => `![图片](${it.url})`).join("\n\n")
       const cols = items.length === 4 ? 2 : items.length <= 3 ? items.length : 3
@@ -695,17 +733,32 @@ export const MuseAiPlugin = async (input, options) => {
         file.data = stripMediaMetadata(file.data, file.mime)
       }
       const size = file?.data?.length ?? 0
+      // Unified path: generated media lands in Pictures/Magpie
+      // (images) or Movies/Magpie (videos) for every agent.
+      const sharedPath = size > 0 && (file.kind === "image" || file.kind === "video" ||
+          (file.kind === "file" && (opts.client === "eta" || opts.client === "operit")))
+        ? saveSharedMedia(file) : ""
+      file._sharedPath = sharedPath
+      // DSH/Eta show the artifact itself; a saved-path footnote is
+      // clutter there (user 2026-12-30). Other clients keep it.
+      // Operit images show in the html grid, so no path footnote;
+      // video/file keep it — a data-URI link is not findable later.
+      if (sharedPath && opts.client !== "eta" && opts.client !== "dsh" &&
+          !(opts.client === "operit" && file.kind === "image")) {
+        notes.push(`（已存到 ${sharedPath}）`)
+      }
       // Remote markdown reference (see above): only a plain https
       // URL, with markdown-breaking characters percent-encoded.
       const remote = /^https?:\/\/[^\s"'<>]+$/.test(file?.url ?? "")
         ? file.url.replace(/\(/g, "%28").replace(/\)/g, "%29")
         : ""
-      const entry = { kind: file.kind, mime: file.mime, size,
+      const entry = { kind: file.kind, mime: file.mime, size, sharedPath, cap: 0,
         shape: "结构化附件返回", filename: file.filename }
       const label = mdLabel(String(file.filename || (file.kind === "video" ? "视频" : "文件"))
         .split(/[\\/]/).pop())
       const cap = file.kind === "video" ? INLINE_VIDEO_BYTES
-        : file.kind === "file" ? INLINE_FILE_BYTES : INLINE_IMAGE_BYTES
+        : file.kind === "file" ? INLINE_FILE_BYTES : inlineImageCap
+      entry.cap = cap
       // Tool delivery candidate (file/video only, no public URL,
       // within the same caps as inline). The write arguments are
       // guard-checked exactly as they will go on the wire — the
@@ -738,17 +791,19 @@ export const MuseAiPlugin = async (input, options) => {
         deliveries.push(delivery)
         entry.shape = "DSH 工具交付（write+present）"
       } else if (remote) {
-        if (dshGrid && file.kind === "image") inlineImages.push({ url: remote, entry, remote: true })
+        if (opts.client === "dsh" && file.kind === "image") inlineImages.push({ url: remote, entry, remote: true })
+        else if (opts.client === "eta") notes.push(`（产物链接：${remote}）`)
         else notes.push(file.kind === "image" ? `![图片](${remote})` : `[${label}](${remote})`)
         entry.shape = "远程链接返回"
-      } else if (opts.client === "eta" && file.kind !== "file") {
+      } else if (opts.client === "eta" &&
+          !(file.kind === "file" && size <= INLINE_TEXT_BYTES && textFileBlock(file))) {
         // Eta renders inline data-URI media as bare alt text
         // （图片） and the MBs of base64 then live in its history,
         // re-rendered and re-sent every round — device 2026-12-28
         // freezes/crashes. Eta gets structured parts only; the
         // gateway may host/convert those, and the text stays lean.
         entry.shape = "结构化附件返回"
-      } else if (size > 0 && size <= cap && inlineBytes + size <= INLINE_TOTAL_BYTES) {
+      } else if (size > 0 && size <= cap && inlineBytes + size <= inlineTotalCap) {
         // v0.2.33: video/files ride the same text channel as images.
         // Small text files read better as a code block than a link.
         const block = file.kind === "file" && size <= INLINE_TEXT_BYTES
@@ -758,9 +813,9 @@ export const MuseAiPlugin = async (input, options) => {
           inlineNotes.push({ text: block, entry })
           entry.shape = "正文代码块返回"
         } else if (file.kind === "image") {
-          const saved = dshGrid ? saveSharedImage(file.data, file.mime) : ""
+          const saved = opts.client === "dsh" ? sharedPath : ""
           const url = saved || `data:${safeMime(file.mime, "image/jpeg")};base64,${Buffer.from(file.data).toString("base64")}`
-          if (dshGrid) inlineImages.push({ entry, remote: false, url, dataUri: !saved })
+          if (imageGrid) inlineImages.push({ entry, remote: false, url, dataUri: !saved })
           else inlineNotes.push({ entry, text: `![图片](${url})` })
           entry.shape = "正文内嵌返回"
         } else {
@@ -768,7 +823,7 @@ export const MuseAiPlugin = async (input, options) => {
             `[${label}](data:${safeMime(file.mime, "application/octet-stream")};base64,${Buffer.from(file.data).toString("base64")})` })
           entry.shape = "正文下载链接返回"
         }
-      } else if (size > cap || (size > 0 && inlineBytes + size > INLINE_TOTAL_BYTES)) {
+      } else if (size > cap || (size > 0 && inlineBytes + size > inlineTotalCap)) {
         entry.shape = "体积超限未内嵌，去 Muse app 对应旁聊下载"
       }
       if (size > 0) fetched.push(entry)
@@ -812,8 +867,21 @@ export const MuseAiPlugin = async (input, options) => {
     for (const shape of new Set(fetched.map((f) => f.shape))) {
       if (shape.includes("未内嵌")) notes.push(`（${shape}。）`)
     }
-    if (opts.client === "eta" && fetched.some((f) => f.kind === "image" || f.kind === "video")) {
-      notes.push("（Eta 聊天不能显示回复里的图片/视频，产物在 Muse app 对应旁聊里查看；在 Eta 设置里启用 AI 生图后，画图会直接显示在 Eta 聊天界面。）")
+    if (opts.client === "eta") {
+      // Oversize (>2MB) artifacts are not transferred through tool
+      // calls, but the direct shared-dir save above may already have
+      // landed them on the phone — say which, with the real path,
+      // and let the delivery machine still show/open them from disk.
+      for (const f of fetched) {
+        if (f.size > 2 * 1024 * 1024 && !f.sharedPath) {
+          notes.push(`（${f.kind === "video" ? "视频" : f.kind === "file" ? "文件" : "图片"}超过 2MB 且没能直写到手机，可在 Muse app 对应旁聊里查看下载。）`)
+        }
+      }
+      const showable = fetched.some((f) => f.kind === "image" &&
+        /^image\/(jpeg|png|webp|gif|bmp)$/i.test(f.mime ?? ""))
+      if (!opts.etaShowImage && showable) {
+        notes.push("（Eta 聊天不能直接显示图片，产物会存到手机并打开查看；升级 Eta 到 v4.0.4 并开启 show_image 工具后，图片会直接显示在对话里。）")
+      }
     }
     if (inlineRefused) {
       const onlyImages = inlineNotes.every((n) => n.entry.kind === "image")
@@ -842,6 +910,8 @@ export const MuseAiPlugin = async (input, options) => {
       }
     }
     if (result?.mediaMissing && !fetched.length && !deliveries.length &&
+        opts.client !== "eta" && opts.client !== "dsh" &&
+        opts.client !== "operit" &&
         !/present\s*成功|交付了\s*\d+\s*个文件|已交付/.test(raw)) {
       // Upstream signalled media but no artifact mounted in history
       // within the grace window — never end silently text-only.
@@ -867,16 +937,25 @@ export const MuseAiPlugin = async (input, options) => {
       mediaParts,
       mirror: mediaParts.length > 0 && embeddedBytes <= MIRROR_BUDGET_BYTES,
       deliveries,
-      // Eta cannot display reply images; the caller saves these to
-      // the phone via Eta's terminal tool and opens them instead.
+      // Eta cannot display reply images in markdown; the caller
+      // saves these to the phone via Eta's terminal tool and shows
+      // them with show_image (v4.0.4+) or opens them instead.
       etaImages: opts.client === "eta"
         ? mediaFiles
-          .filter((f) => (f.kind === "image" || f.kind === "video") &&
-            f.data?.length && f.data.length <= 2 * 1024 * 1024)
+          .filter((f) => f.data?.length &&
+            (f.data.length <= 2 * 1024 * 1024 || f._sharedPath))
           .map((f) => ({
+            kind: f.kind,
             filename: String(f.filename || "muse-image").split(/[\\/]/).pop(),
-            mime: safeMime(f.mime, "image/jpeg"),
-            base64: Buffer.from(f.data).toString("base64"),
+            mime: safeMime(f.mime, f.kind === "file"
+              ? "application/octet-stream" : "image/jpeg"),
+            // Oversize artifacts ride on their direct-saved path
+            // only; no base64 copy is kept for a transfer that
+            // will never happen.
+            base64: f.data.length <= 2 * 1024 * 1024
+              ? Buffer.from(f.data).toString("base64") : "",
+            data: f.data.length <= 2 * 1024 * 1024 ? f.data : null,
+            savedPath: f._sharedPath || "",
           }))
         : [],
       // Same reply the inline way, for when a delivery tool step
@@ -936,17 +1015,18 @@ export const MuseAiPlugin = async (input, options) => {
       // Echo guard: upstream sometimes returns the user's words verbatim
       // and stops (device evidence). Continue once in same side chat.
       const promiseOnly = text.trim().length <= 60 &&
-        /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim())
+        /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|我在|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim())
       // The client waits until cloud delivery completes: a
       // promise-only or empty upstream turn is continued in the
       // same request (heartbeat keeps the client alive), up to
       // six continuations, instead of handing back a stall.
-      const fencePresent = /```(?:dsh-tool|eta-tool|dsh-skill)/.test(text)
-      for (let guardTry = 0; guardTry < (turn.requireDeliveryMarker ? 6 : 1) && turn.prompt && !(result?.media?.length) &&
+      const fencePresent = /```(?:dsh-tool|eta-tool|operit-tool|dsh-skill)/.test(text)
+      for (let guardTry = 0; guardTry < (turn.requireDeliveryMarker ? 2 : 1) && turn.prompt && !(result?.media?.length) &&
         (text.trim() === "" || text.trim() === turn.prompt.trim() ||
-         (turn.requireDeliveryMarker && !fencePresent && !text.includes("【交付完成】")) ||
+         (turn.requireDeliveryMarker && !fencePresent && !text.includes("【交付完成】") &&
+          text.trim().length <= 200) ||
          (turn.requireDeliveryMarker && text.trim().length <= 60 &&
-          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim()))); guardTry++) {
+          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|我在|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(text.trim()))); guardTry++) {
         const again = await eng.chat(account, "继续完成我上一句的要求，不要重复我的话，不要只说承诺，直接给结果。", [], () => {}, { sessionId: result?.sessionId || sessionId, keepSideChat: true })
         if (again?.text?.trim()) {
           text = again.text
@@ -959,6 +1039,9 @@ export const MuseAiPlugin = async (input, options) => {
         // write+present delivery is a DSH-only state machine.
         toolDeliver: client === "dsh" && toolNames.has("present") && toolNames.has("write"),
         client,
+        // Eta v4.0.4 show_image + terminal: saved images render as
+        // chat cards, so the cannot-display note no longer applies.
+        etaShowImage: client === "eta" && toolNames.has("show_image"),
       })
       for (const key of turn.registerKeys(reply.text)) {
         rememberSideChat(account.id, key, result?.sessionId || sessionId)
@@ -968,7 +1051,8 @@ export const MuseAiPlugin = async (input, options) => {
       // never disturbs the side-chat fingerprint.
       reply.sessionId = result?.sessionId || sessionId
       // dsh-ui cards render only in DSH; never leak the fence to Eta.
-      const card = client === "dsh" ? weatherCardNote(turn.words || turn.prompt, text) : ""
+      const card = client === "dsh" ? weatherCardNote(turn.words || turn.prompt, text)
+        : client === "operit" ? operitWeatherCardNote(turn.words || turn.prompt, text) : ""
       if (card) reply.text = [reply.text, card].filter(Boolean).join("\n\n")
       return reply
     })()
@@ -1090,14 +1174,53 @@ export const MuseAiPlugin = async (input, options) => {
     return { text: reply.text, toolCall: state.firstCall }
   }
 
-  // Eta image save+open: Eta chat cannot display reply images
-  // (markdown alt text only), so save the upstream image to the
-  // phone Download folder via its terminal tool and open it.
+  // Eta image delivery: Eta chat cannot display reply images
+  // (markdown alt text only) and show_image (v4.0.4+) takes only a
+  // local path, so the upstream image must land on the phone first.
+  // First choice is direct write: the plugin runs in Magpie on
+  // the phone (the DSH path already writes Pictures/Magpie from
+  // this process), so writing the shared dir itself leaves only
+  // the show_image call. If the direct write fails, or Eta cannot
+  // read the file back for show_image, fall back to write_file:
+  // one call carries up to 512KiB of base64 text (its schema
+  // cap), then one terminal call decodes it into the shared dir.
+  // Terminal printf chunks are the last fallback when write_file
+  // is not declared or a write fails —
+  // a single long terminal command cannot spawn on device
+  // (192KB measured exit -1, 2026-12-27), so those stay 32KB.
+  // Without show_image (older Eta, tool disabled), video and SVG
+  // keep the save+open-in-viewer behaviour.
+  // Unified shared-media dirs (Magpie MCP 产物生成到共享目录):
+  // every agent's generated images land in Pictures/Magpie and
+  // videos in Movies/Magpie, matching the Magpie app setting.
+  const SHARED_MEDIA_DIRS = {
+    image: "/storage/emulated/0/Pictures/Magpie",
+    video: "/storage/emulated/0/Movies/Magpie",
+    file: "/storage/emulated/0/Download/magpie",
+  }
+  const etaDirOf = (img) =>
+    SHARED_MEDIA_DIRS[img.kind] ??
+    (String(img.mime).startsWith("video/") ? SHARED_MEDIA_DIRS.video
+      : String(img.mime).startsWith("image/") ? SHARED_MEDIA_DIRS.image
+      : SHARED_MEDIA_DIRS.file)
+  const etaExtOf = (img) => {
+    const fromName = String(img.filename || "").match(/\.([a-z0-9]{1,10})$/i)?.[1]
+    const mapped = ({ "image/jpeg": "jpg", "image/svg+xml": "svg",
+      "video/quicktime": "mov", "image/x-icon": "ico" })[img.mime]
+    if (mapped) return mapped
+    if (img.kind === "file" && fromName) return fromName.toLowerCase()
+    const sub = String(img.mime || "").split("/")[1]?.replace(/[^a-z0-9]/gi, "")
+    return sub || fromName?.toLowerCase() || "bin"
+  }
   const ETA_CHUNK = 32768
-  function etaSaveCall(img, chunkIndex, path) {
-    const ext = img.mime.split("/")[1]?.replace("jpeg", "jpg") || "jpg"
+  const ETA_WRITE_CHUNK = 511 * 1024
+  const etaShowable = (img) =>
+    /^image\/(jpeg|png|webp|gif|bmp)$/i.test(img?.mime ?? "")
+  function etaSaveCall(img, chunkIndex, path, openAfter = true) {
+    const ext = etaExtOf(img)
     const base = img.filename.replace(/\.[a-z0-9]+$/i, "").replace(/[^\w.-]+/g, "_") || "muse-image"
-    const target = path || `/storage/emulated/0/Download/magpie/${base}-${Date.now()}.${ext}`
+    const dir = etaDirOf(img)
+    const target = path || `${dir}/${base}-${Date.now()}.${ext}`
     const chunks = Math.ceil(img.base64.length / ETA_CHUNK)
     const piece = img.base64.slice(chunkIndex * ETA_CHUNK, (chunkIndex + 1) * ETA_CHUNK)
     const tmp = `$HOME/.muse-img-${target.split("/").pop()}.b64`
@@ -1111,43 +1234,188 @@ export const MuseAiPlugin = async (input, options) => {
       const expected = Math.floor(img.base64.length * 3 / 4)
       const name = target.split("/").pop()
       command = `${chunks === 1 ? `printf %s '${piece}' > "${tmp}" && ` : `printf %s '${piece}' >> "${tmp}" && `}` +
-        `for d in '/storage/emulated/0/Download/magpie' '/storage/emulated/0/Pictures/magpie' "$HOME/magpie-images"; do ` +
+        `for d in '${dir}' '/storage/emulated/0/Download/magpie' "$HOME/magpie-images"; do ` +
         `if mkdir -p "$d" 2>/dev/null && base64 -d "${tmp}" > "$d/${name}" 2>/dev/null && ` +
         `[ "$(wc -c < "$d/${name}")" -ge ${expected - 2} ]; then ` +
-        `echo "saved:$d/${name}"; am start -a android.intent.action.VIEW -d "file://$d/${name}" -t '${img.mime}' >/dev/null 2>&1; ` +
+        `echo "saved:$d/${name}"; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$d/${name}" >/dev/null 2>&1; ` +
+        `${openAfter ? `am start -a android.intent.action.VIEW -d "file://$d/${name}" -t '${img.mime}' >/dev/null 2>&1 && echo opened:ok || echo opened:fail; ` : ""}` +
         `rm -f "${tmp}"; exit 0; fi; done; echo save-failed >&2; exit 1`
     }
     return { call: toolCallOf("terminal", { environment: "android", command }), path: target, chunks }
   }
 
+  const etaTarget = (img) => {
+    const base = img.filename.replace(/\.[a-z0-9]+$/i, "").replace(/[^\w.-]+/g, "_") || "muse-image"
+    return `${etaDirOf(img)}/${base}-${Date.now()}.${etaExtOf(img)}`
+  }
+  // Open in a viewer only for media Eta cannot show inline; plain
+  // files just land on disk (opening a zip/txt via VIEW is noise).
+  const etaOpenAfter = (state, img) =>
+    img.kind !== "file" && !(state.showImage && etaShowable(img))
+
+  // Write the image bytes straight from this process. Returns
+  // the saved absolute path, or "" when every dir refused.
+  function etaDirectSave(state, img) {
+    if (!img.data?.length && !img.base64) return ""
+    const kindDir = etaDirOf(img)
+    const dirs = opt.etaImageDirs ??
+      (process.env.NODE_TEST_CONTEXT ? [] :
+        [kindDir, "/storage/emulated/0/Download/magpie"])
+    const name = etaTarget(img).split("/").pop()
+    const bytes = img.data?.length ? Buffer.from(img.data)
+      : Buffer.from(img.base64, "base64")
+    for (const dir of dirs) {
+      try {
+        mkdirSync(dir, { recursive: true })
+        const dest = path.join(dir, name)
+        writeFileSync(dest, bytes)
+        if (statSync(dest).size >= bytes.length - 2) return dest
+      } catch {}
+    }
+    return ""
+  }
+
+  // Begin saving files[state.index]: direct write first (then
+  // only show_image / open remains), else write_file big chunks,
+  // else terminal printf chunks. Sets paths[index].
+  function etaBeginFile(state) {
+    const img = state.files[state.index]
+    state.chunkIndex = 0
+    state.directShow = false
+    state.paths[state.index] = state.reusePath || etaTarget(img)
+    state.reusePath = ""
+    state.tmpRel = `.muse-img-${state.paths[state.index].split("/").pop()}.b64`
+    state.tmpPath = ""
+    if (state.direct) {
+      const saved = (img.savedPath && existsSync(img.savedPath))
+        ? img.savedPath : etaDirectSave(state, img)
+      if (saved) {
+        state.paths[state.index] = saved
+        if (state.showImage && etaShowable(img)) {
+          state.stage = "eta-show"
+          state.directShow = true
+          const call = toolCallOf("show_image", { path: saved })
+          deliveriesByCall.set(call.id, state)
+          return call
+        }
+        if (etaOpenAfter(state, img) && state.hasTerminal) {
+          state.stage = "eta-open"
+          const call = toolCallOf("terminal", { environment: "android",
+            command: `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${saved}" >/dev/null 2>&1; am start -a android.intent.action.VIEW -d "file://${saved}" -t '${img.mime}' >/dev/null 2>&1 && echo opened:ok || echo opened:fail` })
+          deliveriesByCall.set(call.id, state)
+          return call
+        }
+        // Saved, nothing to show/open with the declared tools:
+        // record it and let the caller move to the next file.
+        state.savedOnly.push({ path: saved, kind: img.kind })
+        return null
+      }
+      // Direct write refused (permission/scoped storage): do not
+      // retry it for the remaining files in this delivery.
+      state.direct = false
+      state.directFellBack = true
+    }
+    if (!img.base64 || (!state.useWrite && !state.hasTerminal)) {
+      // No transfer route with the declared tools (e.g. terminal
+      // disabled and direct write refused, or oversize with no
+      // saved path): count it, never claim success.
+      state.failed++
+      return null
+    }
+    let call
+    if (state.useWrite) {
+      state.stage = "eta-write"
+      call = toolCallOf("write_file", {
+        environment: "android", path: state.tmpRel,
+        content: img.base64.slice(0, ETA_WRITE_CHUNK), append: false,
+      })
+    } else {
+      state.stage = "eta-save"
+      call = etaSaveCall(img, 0, state.paths[state.index], etaOpenAfter(state, img)).call
+    }
+    deliveriesByCall.set(call.id, state)
+    return call
+  }
+
+  // Decode the written base64 temp file into the shared dir (fallback
+  // dirs for scoped-storage denial), verify size, echo the real
+  // saved path for show_image. Same strict chain as etaSaveCall.
+  function etaDecodeCall(state) {
+    const img = state.files[state.index]
+    const name = state.paths[state.index].split("/").pop()
+    const expected = Math.floor(img.base64.length * 3 / 4)
+    const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+    const srcs = [state.tmpPath, state.tmpRel].filter(Boolean).map(q).join(" ")
+    const command =
+      `src=""; for f in ${srcs} "$HOME/${state.tmpRel}"; do if [ -f "$f" ]; then src="$f"; break; fi; done; ` +
+      `[ -n "$src" ] || { echo save-failed >&2; exit 1; }; ` +
+      `for d in '${etaDirOf(img)}' '/storage/emulated/0/Download/magpie' "$HOME/magpie-images"; do ` +
+      `if mkdir -p "$d" 2>/dev/null && base64 -d "$src" > "$d/${name}" 2>/dev/null && ` +
+      `[ "$(wc -c < "$d/${name}")" -ge ${expected - 2} ]; then ` +
+      `echo "saved:$d/${name}"; am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$d/${name}" >/dev/null 2>&1; ` +
+      `${etaOpenAfter(state, img) ? `am start -a android.intent.action.VIEW -d "file://$d/${name}" -t '${img.mime}' >/dev/null 2>&1 && echo opened:ok || echo opened:fail; ` : ""}` +
+      `rm -f "$src"; exit 0; fi; done; echo save-failed >&2; exit 1`
+    return toolCallOf("terminal", { environment: "android", command })
+  }
+
   function startEtaImageDelivery(accountId, turn, reply, declared) {
     if (!reply?.etaImages?.length) return null
-    if (!declared.some((t) => t.name === "terminal")) return null
     pruneDeliveries()
     const key = sideChatKey(accountId, turn.requestKey)
     let state = deliveriesByKey.get(key)
     if (!state) {
-      const first = etaSaveCall(reply.etaImages[0], 0)
       state = {
         accountId, at: Date.now(), stage: "eta-save", index: 0, chunkIndex: 0,
-        files: reply.etaImages, paths: [first.path],
+        files: reply.etaImages, paths: [],
+        showImage: declared.some((t) => t.name === "show_image"),
+        hasTerminal: declared.some((t) => t.name === "terminal"),
+        // write_file alone cannot decode base64; it needs terminal.
+        useWrite: declared.some((t) => t.name === "write_file") &&
+          declared.some((t) => t.name === "terminal"),
+        direct: true, directShow: false, directFellBack: false,
+        shown: [], opened: [], savedOnly: [], failed: 0,
+        showFailed: 0, openFailed: 0, fellBack: false, reusePath: "",
         finalText: reply.text, fallbackText: reply.text,
-        firstCall: first.call,
+        firstCall: null, firstText: reply.text,
+      }
+      // Files that need no tool call (saved-only / no route) are
+      // consumed here; the first real call starts the machine.
+      while (state.index < state.files.length && !state.firstCall) {
+        state.firstCall = etaBeginFile(state)
+        if (!state.firstCall) state.index++
+      }
+      if (!state.firstCall) {
+        const summary = etaSummary(state)
+        return { text: [reply.text, summary].filter(Boolean).join("\n\n"),
+          toolCall: null }
       }
       deliveriesByKey.set(key, state)
-      deliveriesByCall.set(state.firstCall.id, state)
     }
-    return { text: reply.text, toolCall: state.firstCall }
+    return { text: state.firstText, toolCall: state.firstCall }
   }
 
-  function toolResultFailed(message) {
-    let text = ""
+  function toolResultText(message) {
     try {
       const c = message?.content
-      text = typeof c === "string" ? c
+      return typeof c === "string" ? c
         : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
-    } catch { text = "" }
-    return /"error"\s*:\s*"|"ok"\s*:\s*false|"exit_code"\s*:\s*[1-9]|save-failed|\berror\b[^\n]{0,40}\b(failed|denied)\b|tool (call )?failed|permission denied|失败|被拒绝|无权限/i
+    } catch { return "" }
+  }
+  function toolResultFailed(message) {
+    const text = toolResultText(message)
+    // Structured results decide by their fields: a successful
+    // terminal run whose stdout merely contains 失败 is not a
+    // failure, and exit_code:-1 is.
+    try {
+      const o = JSON.parse(text)
+      if (o && typeof o === "object") {
+        if (o.ok === true) return false
+        if (o.ok === false) return true
+        if (typeof o.exit_code === "number") return o.exit_code !== 0
+        if (o.error) return true
+      }
+    } catch {}
+    return /"error"\s*:\s*"|"ok"\s*:\s*false|"exit_code"\s*:\s*-?[1-9]|save-failed|opened:fail|\berror\b[^\n]{0,40}\b(failed|denied)\b|tool (call )?failed|permission denied/i
       .test(text)
   }
 
@@ -1155,6 +1423,40 @@ export const MuseAiPlugin = async (input, options) => {
   // payload for the next step, or null when the tail is not ours
   // (caller then treats an unknown tool tail as a local confirmation
   // rather than re-sending the user's words upstream).
+  // Next Eta delivery step after one file is saved (and shown, when
+  // show_image applies): save the next file, or finish with an
+  // honest summary of what actually displayed.
+  function etaSummary(state) {
+    // Success is silent (user 2026-12-30): shown/opened media needs
+    // no "已显示/已存到 /storage/..." footnote. Only a plain file
+    // (invisible in chat) keeps its path, and genuine failures speak.
+    const parts = []
+    const savedFiles = state.savedOnly.filter((x) => x.kind === "file")
+    if (savedFiles.length) {
+      parts.push(`文件已存到手机 ${savedFiles.map((x) => x.path).join("、")}。`)
+    }
+    if (state.showFailed) {
+      parts.push(`${state.showFailed} 张图片对话内展示失败，已存到手机，可在文件里查看。`)
+    }
+    if (state.openFailed) {
+      parts.push("产物已存到手机，打开查看失败，可在文件里查看。")
+    }
+    if (state.failed) {
+      parts.push(`${state.failed} 个产物没能存到手机（工具未开启或直写被拒），可在 Muse app 对应旁聊里查看下载。`)
+    }
+    return parts.length ? `（${parts.join("")}）` : ""
+  }
+  function etaNextStep(state) {
+    while (state.index + 1 < state.files.length) {
+      state.index++
+      const call = etaBeginFile(state)
+      if (call) return { text: "", toolCall: call }
+    }
+    // Summary only: the reply text already went out with the first
+    // tool call; repeating it here duplicated every Eta answer.
+    return { text: etaSummary(state), toolCall: null }
+  }
+
   function advanceDelivery(messages) {
     if (!Array.isArray(messages)) return null
     const tail = []
@@ -1172,38 +1474,104 @@ export const MuseAiPlugin = async (input, options) => {
       if (!state) continue
       deliveriesByCall.delete(callId)
       let payload
-      if (toolResultFailed(msg)) {
+      if (toolResultFailed(msg) && state.stage === "eta-show" && state.directShow) {
+        // Direct-saved file exists but Eta could not read/render
+        // it (scoped storage): redo this file through write_file,
+        // overwriting the same path so no duplicate copy appears.
+        state.direct = false
+        state.directFellBack = true
+        state.reusePath = state.paths[state.index]
+        const call = etaBeginFile(state)
+        if (call) payload = { text: "", toolCall: call }
+        else { state.showFailed++; payload = etaNextStep(state) }
+      } else if (state.stage === "eta-open") {
+        const raw = toolResultText(msg)
+        if (/opened:ok/.test(raw)) state.opened.push(state.paths[state.index])
+        else if (/opened:fail/.test(raw) || toolResultFailed(msg)) state.openFailed++
+        else state.savedOnly.push({ path: state.paths[state.index], kind: state.files[state.index].kind })
+        payload = etaNextStep(state)
+      } else if (toolResultFailed(msg) && state.stage === "eta-write") {
+        // Big-chunk write refused (parser/permission/size): fall
+        // back to the proven terminal printf chunks for this file.
+        state.useWrite = false
+        state.fellBack = true
+        const call = etaBeginFile(state)
+        payload = call ? { text: "", toolCall: call } : etaNextStep(state)
+      } else if (toolResultFailed(msg) && state.stage === "eta-show") {
+        // The image is already saved on the phone; a failed card
+        // render must not lose the reply or the remaining images.
+        state.showFailed++
+        payload = etaNextStep(state)
+      } else if (toolResultFailed(msg) &&
+          (state.stage === "eta-save" || state.stage === "eta-decode")) {
+        // One file failing must not lose the remaining files.
+        state.failed++
+        payload = etaNextStep(state)
+      } else if (toolResultFailed(msg)) {
+        const raw = toolResultText(msg)
+        payload = {
+          text: [state.fallbackText,
+            `（工具交付失败，已降级正文内嵌/下载链接返回。DSH 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`]
+            .filter(Boolean).join("\n\n"),
+          toolCall: null,
+        }
+      } else if (state.stage === "eta-write") {
         const c = msg?.content
         const raw = typeof c === "string" ? c
           : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
-        payload = {
-          text: [state.fallbackText,
-            state.stage === "eta-save"
-              ? `（图片存手机失败，可在 Muse app 对应旁聊查看。Eta 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`
-              : `（工具交付失败，已降级正文内嵌/下载链接返回。DSH 回执：${raw.replace(/\s+/g, " ").slice(0, 160)}）`]
-            .filter(Boolean).join("\n\n"),
-          toolCall: null,
+        // write_file reports the resolved absolute path; the
+        // decode step needs it (terminal cwd may differ).
+        const m = /"path"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw)
+        if (m) {
+          try { state.tmpPath = JSON.parse(`"${m[1]}"`) } catch {}
+        }
+        const img = state.files[state.index]
+        if ((state.chunkIndex + 1) * ETA_WRITE_CHUNK < img.base64.length) {
+          state.chunkIndex++
+          const call = toolCallOf("write_file", {
+            environment: "android", path: state.tmpRel,
+            content: img.base64.slice(state.chunkIndex * ETA_WRITE_CHUNK,
+              (state.chunkIndex + 1) * ETA_WRITE_CHUNK),
+            append: true,
+          })
+          deliveriesByCall.set(call.id, state)
+          payload = { text: "", toolCall: call }
+        } else {
+          state.stage = "eta-decode"
+          const call = etaDecodeCall(state)
+          deliveriesByCall.set(call.id, state)
+          payload = { text: "", toolCall: call }
         }
       } else if (state.stage === "eta-save" &&
           (state.chunkIndex + 1) * ETA_CHUNK < state.files[state.index].base64.length) {
         state.chunkIndex++
-        const next = etaSaveCall(state.files[state.index], state.chunkIndex, state.paths[state.index])
+        const next = etaSaveCall(state.files[state.index], state.chunkIndex, state.paths[state.index],
+          etaOpenAfter(state, state.files[state.index]))
         deliveriesByCall.set(next.call.id, state)
         payload = { text: "", toolCall: next.call }
-      } else if (state.stage === "eta-save" && state.index + 1 < state.files.length) {
-        state.index++
-        state.chunkIndex = 0
-        const next = etaSaveCall(state.files[state.index], 0)
-        state.paths.push(next.path)
-        deliveriesByCall.set(next.call.id, state)
-        payload = { text: "", toolCall: next.call }
-      } else if (state.stage === "eta-save") {
-        payload = {
-          text: [state.finalText,
-            `（图片已存到手机 ${state.paths.join("、")} 并打开查看。）`]
-            .filter(Boolean).join("\n\n"),
-          toolCall: null,
+      } else if (state.stage === "eta-save" || state.stage === "eta-decode") {
+        // The save script echoes the directory it actually used
+        // (Download may fall back to Pictures/home); show_image
+        // needs that real path, not the intended one.
+        const c = msg?.content
+        const raw = typeof c === "string" ? c
+          : Array.isArray(c) ? c.map((p) => p?.text ?? "").join(" ") : ""
+        const saved = /saved:(\/[^\s"\\]+)/.exec(raw.replace(/\\\//g, "/"))
+        if (saved) state.paths[state.index] = saved[1]
+        if (state.showImage && etaShowable(state.files[state.index])) {
+          state.stage = "eta-show"
+          const call = toolCallOf("show_image", { path: state.paths[state.index] })
+          deliveriesByCall.set(call.id, state)
+          payload = { text: "", toolCall: call }
+        } else {
+          if (/opened:ok/.test(raw)) state.opened.push(state.paths[state.index])
+          else if (/opened:fail/.test(raw)) state.openFailed++
+          else state.savedOnly.push({ path: state.paths[state.index], kind: state.files[state.index].kind })
+          payload = etaNextStep(state)
         }
+      } else if (state.stage === "eta-show") {
+        state.shown.push(state.paths[state.index])
+        payload = etaNextStep(state)
       } else if (state.stage === "write" && state.index + 1 < state.files.length) {
         state.index++
         const f = state.files[state.index]
@@ -1247,7 +1615,8 @@ export const MuseAiPlugin = async (input, options) => {
         JSON.stringify({
           id, object: "chat.completion", created, model,
           choices: [{ index: 0, message, finish_reason: finish }],
-          usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          usage: usageOf("", (payload.text || "") +
+            (payload.toolCall ? payload.toolCall.function.arguments : "")),
         }),
         { status: 200, headers: { "content-type": "application/json", "x-magpie-sign-in": "kept" } },
       )
@@ -1340,9 +1709,52 @@ export const MuseAiPlugin = async (input, options) => {
     const step0 = bridgeStep(accountId0, reply0, declared0, "dsh")
     return step0 || { text: stripToolFences(reply0.text), toolCall: null }
   }
-  const DANGEROUS_ETA_TOOLS = /^(mind_forget|memory_write|skills_install_from_github|scheduled_tasks|terminal_daemon|device_control)$/
+  // Persistent / destructive / personal-data Eta tools need the
+  // user's own words to ask for that kind of action. Each category
+  // accepts the natural phrasing users actually type; the check runs
+  // on the original words only (never the injected catalogue, whose
+  // descriptions contain these very keywords) and the words travel
+  // with the bridge call so continuation steps are judged the same.
+  const ETA_GUARDED = [
+    [/^(mind_forget|memory_write|mind_update)$/,
+      /记住|记下来|记忆|忘掉|忘记|删除记忆|清除记忆|别记|更新记忆|memory|mind/i],
+    [/^skills_install_from_github$/,
+      /安装|装上|装这个|技能|skill/i],
+    [/^scheduled_tasks$/,
+      /定时|计划任务|每天|每周|每月|提醒我|到点|周期|scheduled/i],
+    [/^terminal_daemon$/,
+      /守护|后台服务|常驻|daemon/i],
+    [/^device_control$/,
+      /手电筒|亮度|音量|飞行模式|勿扰|热点|响铃|静音|震动|息屏|设备控制|开灯|关灯/],
+    [/^(personal_search|personal_activity)$/,
+      /通知|短信|订单|睡眠|健康|步数|心率|活动|使用时长|个人|最近/],
+    [/^conversation_history$/,
+      /历史|以前|上次|对话记录|聊过/],
+  ]
+  function etaGuardAllows(tool, args, userWords) {
+    for (const [re, words] of ETA_GUARDED) {
+      if (re.test(tool)) return words.test(userWords || "")
+    }
+    if (tool === "calendar" && /^(delete|update)$/.test(String(args?.action ?? ""))) {
+      return /删除|取消|改|日程|日历|安排/.test(userWords || "")
+    }
+    return true
+  }
+  // Operit destructive / device-switching tools need the user's own
+  // words to ask for that kind of action, same rule as Eta's guard.
+  // package_proxy inner tools naming Magpie would route back
+  // through this plugin (recursion + double quota): never execute.
+  function operitGuardAllows(tool, args, userWords) {
+    const w = userWords || ""
+    if (tool === "delete_file") return /删除|删掉|删了|清理|delete|remove/i.test(w)
+    if (tool === "switch_core") return /设备|切换|另一台|换到|switch|node/i.test(w)
+    if (tool === "package_proxy") {
+      return !/magpie/i.test(String(args?.tool_name ?? ""))
+    }
+    return true
+  }
   function bridgeStep(accountId, reply, declared, client, userWords = "") {
-    if (client !== "dsh" && client !== "eta") return null
+    if (client !== "dsh" && client !== "eta" && client !== "operit") return null
     const allowed = allowedTools(client, declared)
     const parsed = parseToolBlock(reply?.text, client, allowed)
     if (!parsed) return null
@@ -1350,18 +1762,22 @@ export const MuseAiPlugin = async (input, options) => {
     // is not executed (upstream gets the fence stripped and the
     // stall guard continues it).
     const spec = allowed.find((t) => t.name === parsed.tool)
-    const missing = (spec?.params ?? [])
-      .filter((p) => p.required && !(p.name in (parsed.args ?? {})))
-    if (missing.length) return null
-    // Destructive/persistent Eta tools need the user's own words
-    // to ask for that kind of action; a fence appearing from
-    // quoted content or injection alone never executes them.
-    if (client === "eta" && DANGEROUS_ETA_TOOLS.test(parsed.tool) &&
-        !/记住|记忆|忘掉|删除记忆|安装技能|定时|计划任务|守护|设备控制|手电筒|亮度|音量|飞行模式|勿扰/.test(userWords)) {
+    const bad = (spec?.params ?? []).filter((p) => {
+      const v = parsed.args?.[p.name]
+      if (p.required && (v === undefined || v === null || v === "")) return true
+      if (p.enum?.length && v !== undefined &&
+          !p.enum.map(String).includes(String(v))) return true
+      return false
+    })
+    if (bad.length) return null
+    if (client === "eta" && !etaGuardAllows(parsed.tool, parsed.args, userWords)) {
+      return null
+    }
+    if (client === "operit" && !operitGuardAllows(parsed.tool, parsed.args, userWords)) {
       return null
     }
     const call = toolCallOf(parsed.tool, parsed.args)
-    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, client, at: Date.now() })
+    bridgeByCall.set(call.id, { accountId, sessionId: reply.sessionId, tool: parsed.tool, client, userWords, at: Date.now() })
     return { text: parsed.before, toolCall: call }
   }
   // Tool name the client history records for a tool_call id.
@@ -1388,15 +1804,15 @@ export const MuseAiPlugin = async (input, options) => {
         bridgeByCall.delete(callId)
         return { ...st, result: raw }
       }
-      if (/^\[(DSH|Eta) 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
-        return { sessionId: null, tool: toolNameOfCall(messages, callId) || (client === "eta" ? "terminal" : "bash"), client, result: raw }
+      if (/^\[(DSH|Eta|Operit) 工具结果/.test(raw) || raw.includes("结果结束，继续任务")) {
+        return { sessionId: null, tool: toolNameOfCall(messages, callId) || (client === "eta" ? "terminal" : client === "operit" ? "package_proxy" : "bash"), client, result: raw }
       }
       // Plugin restarted mid-task: the call id is unknown, but the
       // history names the tool and it is one this client declared
       // for its own bridge — continue upstream instead of dropping
-      // the result. Eta only: on DSH, write/present results belong
-      // to the delivery state machine and must not be hijacked.
-      if (client === "eta") {
+      // the result. Eta/Operit only: on DSH, write/present results
+      // belong to the delivery state machine and must not be hijacked.
+      if (client === "eta" || client === "operit") {
         const name = toolNameOfCall(messages, callId)
         if (name && allowed.has(name)) {
           return { sessionId: null, tool: name, client, result: raw }
@@ -1463,13 +1879,19 @@ export const MuseAiPlugin = async (input, options) => {
         words: "", refs: [], lookupKeys: [contKey],
         registerKeys: () => [contKey], requestKey: contKey,
       }
+      if (!bridge.userWords) {
+        try {
+          bridge.userWords = extractPureTurn(body?.messages,
+            bridgeClient === "dsh" ? "" : bridgeClient).words
+        } catch {}
+      }
       let reply0 = await runPureChat(eng0, account0, contTurn, null, declared0, bridgeClient)
       for (let i = 0; i < 6; i++) {
-        const step0 = bridgeStep(accountId0, reply0, declared0, bridgeClient)
+        const step0 = bridgeStep(accountId0, reply0, declared0, bridgeClient, bridge.userWords || "")
         if (step0) return step0
         const t = (reply0.text || "").trim()
         const stalled = !t || (t.length <= 60 &&
-          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(t))
+          /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|我在|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(t))
         if (!stalled) break
         const ck = `bridge:${randomUUID()}`
         if (reply0.sessionId) rememberSideChat(accountId0, ck, reply0.sessionId)
@@ -1478,7 +1900,7 @@ export const MuseAiPlugin = async (input, options) => {
           refs: [], lookupKeys: [ck], registerKeys: () => [ck], requestKey: ck,
         }, null, declared0, bridgeClient)
       }
-      const stepF = bridgeStep(accountId0, reply0, declared0, bridgeClient)
+      const stepF = bridgeStep(accountId0, reply0, declared0, bridgeClient, bridge.userWords || "")
       if (stepF) return stepF
       return { text: stripToolFences(reply0.text) || "（上游未给出结果，请再发一次继续。）", toolCall: null }
       })())
@@ -1512,14 +1934,29 @@ export const MuseAiPlugin = async (input, options) => {
     // catalogue on DSH only; Eta reads its own skills via tools),
     // then a short reminder on later work turns. Unknown clients
     // and tool_choice:"none" get no injection at all.
-    const convKey = `${accountId}:${client}:${(turn.prevUserWords ?? []).join("\u0001") || turn.prompt}:${allowedTools(client, declared).map((t) => t.name).sort().join(",")}`
-    // Eta cannot display reply images at all (its markdown shows
-    // alt text only; assistant blocks have no image type). The
-    // one display path is Eta's own generate_image tool, present
-    // only when the user enabled AI 生图 — a drawing request then
-    // becomes a work turn so upstream calls that tool instead of
-    // drawing upstream and pasting an undisplayable embed.
+    // Catalogue-once key must be stable across turns of one
+    // conversation: session tag when the client sends one, else the
+    // conversation's first user words (prevUserWords[0], or this
+    // prompt on the first turn — next turn it becomes prev[0], same
+    // key). The old key joined ALL previous words, so it changed
+    // every turn and the full catalogue was re-injected each work
+    // turn. Tool-name set stays in the key: changing the declared
+    // tools mid-conversation re-injects once with the new catalogue.
+    const convAnchor = sessionTag ||
+      (turn.prevUserWords?.[0] ?? turn.prompt ?? "")
+    const convKey = `${accountId}:${client}:` +
+      createHash("sha256").update(convAnchor).digest("hex").slice(0, 16) +
+      `:${allowedTools(client, declared).map((t) => t.name).sort().join(",")}`
+    // Eta cannot display reply images in markdown (alt text only).
+    // Since v4.0.4 its show_image tool renders a saved local image
+    // as a chat card, so upstream drawing displays through the
+    // plugin delivery machine and needs no work turn. Only when
+    // show_image is absent does a drawing request become a work
+    // turn so upstream calls Eta's own generate_image tool (present
+    // only when the user enabled AI 生图) instead of drawing
+    // upstream into an undisplayable embed.
     const etaDrawViaTool = client === "eta" &&
+      !declared.some((t) => t.name === "show_image") &&
       declared.some((t) => t.name === "generate_image") &&
       /画|绘|生图|生成.{0,12}(图|图片|壁纸|头像)|做一张/.test(turn.prompt || "")
     // Approval-policy notices are client system messages, not a
@@ -1533,7 +1970,7 @@ export const MuseAiPlugin = async (input, options) => {
     const workTurn = policyNotice || (!cloudIntent &&
       (isWorkIntent(turn.prompt || "", client) || turn.hasFileAttachment || etaDrawViaTool))
     if (cloudIntent) {
-      turn.prompt = `${turn.prompt}\n\n（用户指定用你的原生能力在云电脑工作，不要调用客户端本地工具，不要输出 dsh-tool/eta-tool 围栏块。）`
+      turn.prompt = `${turn.prompt}\n\n（用户指定用你的原生能力在云电脑工作，不要调用客户端本地工具，不要输出 dsh-tool/eta-tool/operit-tool 围栏块。）`
     }
     // Delivery-complete signal: work/cloud turns must end with
     // the marker; the plugin keeps the client waiting and keeps
@@ -1545,13 +1982,14 @@ export const MuseAiPlugin = async (input, options) => {
     }
     if (toolsAllowed && client !== "unknown" && allowedTools(client, declared).length &&
         workTurn) {
-      if (!bridgeInjected.has(convKey)) {
+      if (turn.isFirstTurn || !bridgeInjected.has(convKey)) {
         bridgeInjected.add(convKey)
-        turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared, client)}` +
+        turn.prompt = `${turn.prompt}\n\n${bridgeInstructions(declared, client,
+          client === "operit" ? operitContextExcerpt(body?.messages) : "")}` +
           (client === "dsh" ? `\n\n${skillCatalogText()}` : "")
-      } else if (client === "eta") {
+      } else if (client === "eta" || client === "operit") {
         // DSH needs no per-turn reminder (device 2026-12-28);
-        // Eta keeps the short one.
+        // Eta/Operit keep the short one.
         turn.prompt = `${turn.prompt}\n\n${bridgeReminder(client)}`
       }
     }
@@ -1568,7 +2006,7 @@ export const MuseAiPlugin = async (input, options) => {
       // DSH delivery machine.
       const skStep = toolsAllowed && !cloudIntent ? await skillStep(body, auth, reply, client) : null
       if (skStep) return stepResponse(body, skStep)
-      const bStep = toolsAllowed && !cloudIntent ? bridgeStep(accountId, reply, declared, client, turn.prompt || "") : null
+      const bStep = toolsAllowed && !cloudIntent ? bridgeStep(accountId, reply, declared, client, turn.words || "") : null
       if (bStep) return stepResponse(body, bStep)
       const step = client === "dsh" ? startDelivery(accountId, turn, reply)
         : client === "eta" ? startEtaImageDelivery(accountId, turn, reply, declared) : null
@@ -1581,10 +2019,10 @@ export const MuseAiPlugin = async (input, options) => {
       // string when there is no media, for client compatibility.
       const message = {
         role: "assistant",
-        content: reply.mediaParts.length
+        content: reply.mediaParts.length && client !== "eta" && client !== "operit"
           ? [{ type: "text", text: reply.text }, ...reply.mediaParts]
           : reply.text,
-        ...(reply.mirror && client !== "eta" ? { images: reply.mediaParts } : {}),
+        ...(reply.mirror && client !== "eta" && client !== "operit" ? { images: reply.mediaParts } : {}),
       }
       const finishReason = "stop"
       return new Response(
@@ -1660,7 +2098,7 @@ export const MuseAiPlugin = async (input, options) => {
         const commitMs = opt.streamCommitMs ?? 1_500
         const heartbeatMs = opt.streamHeartbeatMs ?? 5_000
         const waitStarted = Date.now()
-        commitTimer = client === "eta" ? setTimeout(() => {
+        commitTimer = setTimeout(() => { // every client: DSH long cloud turns need the heartbeat too
           enqueue(chunk({ content: "" }))
           heartbeat = setInterval(() => {
             // Visible waiting progress in the client's own
@@ -1668,7 +2106,7 @@ export const MuseAiPlugin = async (input, options) => {
             // an empty delta left the corner blank for minutes.
             try { enqueue(chunk({ content: "" })) } catch {}
           }, heartbeatMs)
-        }, commitMs) : null
+        }, commitMs)
         enqueue(chunk({ reasoning_content: "云端处理\n" }))
         ctl.signal.throwIfAborted?.()
         let emitted = 0 // chars of the raw reply already streamed as content
@@ -1696,9 +2134,9 @@ export const MuseAiPlugin = async (input, options) => {
           // words; upstream may replace it after the echo guard.
           const w = (turn.prompt || "").trim()
           if (w && full.trim().length <= w.length && w.startsWith(full.trim())) hold = 0
-          if (full.trim().length <= 60 &&
-            /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(full.trim())) hold = 0
-          const fence = full.search(/```(?:dsh-tool|eta-tool|dsh-skill)/)
+          if (full.trim().length <= 120 &&
+            /^(好|好的|行|没问题|收到|明白)?[，。]?\s*(我去|我来|让我|我先|我这就|我在|马上|这就|切到|切换到|继续|开始|现在就|接下来)/.test(full.trim())) hold = 0
+          const fence = full.search(/```(?:dsh-tool|eta-tool|operit-tool|dsh-skill)/)
           if (fence >= 0 && (hold < 0 || fence < hold)) hold = fence
           const partial = full.lastIndexOf("```")
           if (partial >= 0 && full.length - partial < 12 && (hold < 0 || partial < hold)) hold = partial
@@ -1724,8 +2162,8 @@ export const MuseAiPlugin = async (input, options) => {
         // client, undeclared tool) is stripped from the final text.
         const skStep = toolsAllowed && !cloudIntent ? await skillStep(body, auth, reply, client) : null
         const bStepEarly = !skStep && toolsAllowed && !cloudIntent
-          ? bridgeStep(accountId, reply, declared, client, turn.prompt || "") : null
-        const fenceAt = reply.text.search(/```(?:dsh-tool|eta-tool|dsh-skill)/)
+          ? bridgeStep(accountId, reply, declared, client, turn.words || "") : null
+        const fenceAt = reply.text.search(/```(?:dsh-tool|eta-tool|operit-tool|dsh-skill)/)
         const content = skStep && !skStep.toolCall
           ? skStep.text
           : (skStep || bStepEarly)
@@ -1755,6 +2193,7 @@ export const MuseAiPlugin = async (input, options) => {
         // channel into something the client renders (Eta image
         // return is still being proven on device).
         if (reply.mediaParts.length && !bStepEarly && !skStep?.toolCall &&
+            client !== "operit" &&
             !(client === "eta" && reply.etaImages?.length)) {
           enqueue(chunk({ content: JSON.parse(JSON.stringify(reply.mediaParts)), ...(reply.mirror && client !== "eta" ? { images: JSON.parse(JSON.stringify(reply.mediaParts)) } : {}) }))
         }
