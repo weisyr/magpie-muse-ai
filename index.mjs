@@ -701,15 +701,18 @@ export const MuseAiPlugin = async (input, options) => {
     }
     const imageBlock = (items) => {
       if (operit) {
-        const cols = items.length === 1 ? 1 : items.length === 4 ? 2 : items.length <= 3 ? items.length : 3
-        const width = cols === 1 ? "100%" : cols === 2 ? "50%" : "33%"
-        const rows = []
-        for (let i = 0; i < items.length; i += cols) {
-          const cells = items.slice(i, i + cols).map((it) =>
-            `<td style="width:${width};padding:2px"><img src="${it.url}" style="max-width:100%;height:auto"></td>`)
-          rows.push(`<tr>${cells.join("")}</tr>`)
-        }
-        return `<html class="info-card"><table width="100%" border="0" cellspacing="0" cellpadding="0">${rows.join("")}</table></html>`
+        // Operit2 renders Markdown images natively
+        // (MarkdownImageRenderer + data-URI decode, 16MiB cap in
+        // RuntimeHostInteractionService). The old <html> grid rode
+        // the html_cards ToolPkg WebView, which showed nothing on
+        // device for two real images (0.34MB + 0.48MB, 2026-12-30)
+        // — no card, no error. A /storage/... path is not a
+        // substitute: Operit2 only file-reads its VFS roots
+        // (/operitapp, /app, /mnt, /virtual), a real shared-storage
+        // path falls through to the HTTP loader and breaks. So:
+        // one Markdown data-URI image per block, the tested path.
+        // DSH/Eta branches below are untouched.
+        return items.map((it) => `![图片](${it.url})`).join("\n\n")
       }
       if (items.length === 1 || items.some((it) => it.dataUri))
         return items.map((it) => `![图片](${it.url})`).join("\n\n")
@@ -741,7 +744,7 @@ export const MuseAiPlugin = async (input, options) => {
       file._sharedPath = sharedPath
       // DSH/Eta show the artifact itself; a saved-path footnote is
       // clutter there (user 2026-12-30). Other clients keep it.
-      // Operit images show in the html grid, so no path footnote;
+      // Operit images show inline as Markdown, so no path footnote;
       // video/file keep it — a data-URI link is not findable later.
       if (sharedPath && opts.client !== "eta" && opts.client !== "dsh" &&
           !(opts.client === "operit" && file.kind === "image")) {
@@ -911,7 +914,6 @@ export const MuseAiPlugin = async (input, options) => {
     }
     if (result?.mediaMissing && !fetched.length && !deliveries.length &&
         opts.client !== "eta" && opts.client !== "dsh" &&
-        opts.client !== "operit" &&
         !/present\s*成功|交付了\s*\d+\s*个文件|已交付/.test(raw)) {
       // Upstream signalled media but no artifact mounted in history
       // within the grace window — never end silently text-only.

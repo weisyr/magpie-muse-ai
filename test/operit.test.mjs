@@ -154,22 +154,37 @@ const follow = (tools, msgs, prev, res) => base(tools, [...msgs,
   console.log("6 title aux ok")
 }
 
-// 7 media: image in text html only, no structured/mirror duplicates, no footnotes
+// 7 media: native Markdown data-URI images only (Operit2
+// MarkdownImageRenderer path), no html-card grid — that WebView
+// route showed nothing on device for two real images
+// (2026-12-30). No structured/mirror duplicates, no footnotes.
 {
   const png = new Uint8Array(2000).fill(7)
-  const reply = { text: "画好了", media: [{ kind: "image", mime: "image/png", filename: "cat.png", data: png }] }
+  const reply = { text: "画好了", media: [
+    { kind: "image", mime: "image/png", filename: "cat1.png", data: png },
+    { kind: "image", mime: "image/png", filename: "cat2.png", data: new Uint8Array(3000).fill(9) },
+  ] }
   const { call } = await make([reply])
-  const r = await call(base(OPERIT, [SYS, { role: "user", content: "画一只猫" }]))
+  const r = await call(base(OPERIT, [SYS, { role: "user", content: "画两只猫" }]))
   const msg = r.choices[0].message
   assert.equal(typeof msg.content, "string", "content stays string for Operit parser")
-  assert.ok(msg.content.includes('<html class="info-card">'), "html grid present")
+  assert.equal((msg.content.match(/!\[图片\]\(data:image\/png;base64,/g) ?? []).length, 2,
+    "two markdown data-uri images")
+  assert.ok(!msg.content.includes("<html"), "no html card grid")
   assert.ok(!msg.images, "no mirror duplicate")
   assert.ok(!msg.content.includes("已存到"), "no saved-path footnote")
   const { callStream } = await make([reply])
-  const sse = await callStream(base(OPERIT, [SYS, { role: "user", content: "画一只猫" }]))
+  const sse = await callStream(base(OPERIT, [SYS, { role: "user", content: "画两只猫" }]))
   assert.ok(!sse.includes('"images"'), "stream: no mirror")
   assert.ok(!/"content":\[/.test(sse), "stream: no array delta content")
-  assert.ok(sse.includes("info-card"), "stream: html grid in text")
+  assert.ok(sse.includes("![图片](data:image/png;base64,"), "stream: markdown image in text")
+  assert.ok(!sse.includes("info-card"), "stream: no html card")
+  // media signalled upstream but never fetched: must say so,
+  // never end silently text-only on Operit
+  const { call: call2 } = await make([{ text: "画好了", media: [], mediaMissing: true }])
+  const r2 = await call2(base(OPERIT, [SYS, { role: "user", content: "画一只猫" }]))
+  assert.ok(r2.choices[0].message.content.includes("没能从对话记录里取到产物"),
+    "mediaMissing note visible on Operit")
   console.log("7 media ok")
 }
 
